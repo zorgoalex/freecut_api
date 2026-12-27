@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,8 @@ use crate::models::{
 };
 use crate::vacuum::run_vacuum_layout;
 use crate::validation::item_fits_any_stock_public;
+
+mod stock;
 
 const SCALE: f64 = 1000.0;
 const MIN_SLICE_MS: u64 = 80;
@@ -116,6 +119,9 @@ struct StockInfo {
 struct PreparedInput {
     stock_pieces: Vec<StockPiece>,
     cut_pieces: Vec<CutPiece>,
+    // External IDs always index the full request's instance_map. Only
+    // a peeled subset needs a second index into its local cut_pieces.
+    local_by_external: Option<HashMap<usize, usize>>,
     instance_map: Vec<InstanceInfo>,
     stock_map: HashMap<(usize, usize), Vec<StockInfo>>,
     trim: Trim,
@@ -124,6 +130,36 @@ struct PreparedInput {
     oversized_items: Vec<UnplacedItem>,
 }
 
+impl PreparedInput {
+    fn subset(&self, group: &[usize]) -> Self {
+        let cut_pieces: Vec<_> = group.iter().map(|&i| self.cut_pieces[i].clone()).collect();
+        let local_by_external = cut_pieces
+            .iter()
+            .enumerate()
+            .filter_map(|(local, piece)| Some((piece.external_id?, local)))
+            .collect();
+        Self {
+            stock_pieces: self.stock_pieces.clone(),
+            cut_pieces,
+            local_by_external: Some(local_by_external),
+            instance_map: self.instance_map.clone(),
+            stock_map: self.stock_map.clone(),
+            trim: self.trim,
+            cut_width: self.cut_width,
+            oversized_items: Vec::new(),
+        }
+    }
+
+    fn local_index(&self, external: usize) -> Option<usize> {
+        let index = match &self.local_by_external {
+            Some(ids) => *ids.get(&external)?,
+            None => external,
+        };
+        (self.cut_pieces.get(index)?.external_id == Some(external)).then_some(index)
+    }
+}
+
+#[derive(Clone)]
 struct Candidate {
     solution: cut_optimizer_2d::Solution,
     used_stock_count: u32,
@@ -199,49 +235,262 @@ pub async fn optimize_request(
     req: OptimizeRequest,
     config: &AppConfig,
 ) -> Result<OptimizeResponse, OptimizeError> {
-    if req.params.layout_mode.unwrap_or(LayoutMode::Guillotine) == LayoutMode::VacuumTable {
-        return optimize_request_internal(req, config, SolveMode::Default).await;
-    }
-    let strategy = req.params.retry_strategy.unwrap_or(RetryStrategy::Smart);
-    let max_attempts = req.params.max_retry_attempts.unwrap_or(3).max(1) as usize;
-    if matches!(strategy, RetryStrategy::Disabled) || max_attempts <= 1 {
-        return optimize_request_internal(req, config, SolveMode::Default).await;
-    }
-    optimize_with_smart_retry(req, config, max_attempts).await
+    optimize_final(req, config, SolveMode::Default).await
 }
 
 pub async fn optimize_request_beam(
     req: OptimizeRequest,
     config: &AppConfig,
 ) -> Result<OptimizeResponse, OptimizeError> {
-    optimize_request_internal(req, config, SolveMode::BeamEndpoint).await
+    optimize_final(req, config, SolveMode::BeamEndpoint).await
 }
 
 pub async fn optimize_request_alns(
     req: OptimizeRequest,
     config: &AppConfig,
 ) -> Result<OptimizeResponse, OptimizeError> {
-    optimize_request_internal(req, config, SolveMode::AlnsEndpoint).await
+    optimize_final(req, config, SolveMode::AlnsEndpoint).await
 }
 
 #[derive(Clone, Copy)]
 enum SolveMode {
     Default,
+    // MaxRects may propose a slicing layout. Only the smart retry
+    // gate can accept it, after validating all the required cuts.
+    CutTreeRetry,
     BeamEndpoint,
     AlnsEndpoint,
 }
 
-async fn optimize_request_internal(
+// The new search is per external request, not per retry, portfolio node,
+// zone penalty, or destroy/repair iteration. Keep CPU work off async workers.
+async fn optimize_final(
     req: OptimizeRequest,
+    config: &AppConfig,
+    mode: SolveMode,
+) -> Result<OptimizeResponse, OptimizeError> {
+    // Include every retry, profile, blocking-pool wait and the final
+    // geometry check in the reported optimization time.
+    let start = Instant::now();
+    let mut result = select_and_refine(req, config, mode).await?;
+    result.summary.time_ms = start.elapsed().as_millis() as u64;
+    Ok(result)
+}
+
+async fn select_and_refine(
+    req: OptimizeRequest,
+    config: &AppConfig,
+    mode: SolveMode,
+) -> Result<OptimizeResponse, OptimizeError> {
+    if req.params.layout_mode == Some(LayoutMode::VacuumTable) {
+        return crate::admission::blocking(move || {
+            let include_svg = req.params.include_svg.unwrap_or(true);
+            let seed = req.params.seed.unwrap_or_else(generate_seed);
+            optimize_vacuum_request(&req, include_svg, seed)
+        })
+        .await
+        .map_err(|e| OptimizeError::Internal(format!("vacuum task failed: {e}")))?;
+    }
+    let retry = req.params.retry_strategy.unwrap_or(RetryStrategy::Smart);
+    let attempts = req.params.max_retry_attempts.unwrap_or(3) as usize;
+    let count = req.items.iter().map(|p| p.qty as usize).sum::<usize>();
+    let (response, retained) =
+        if matches!(mode, SolveMode::Default) && retry == RetryStrategy::Smart && attempts > 1 {
+            optimize_with_smart_retry(&req, config, attempts).await?
+        } else {
+            (optimize_request_internal(&req, config, mode).await?, None)
+        };
+    // Successfully peeled groups must stay frozen. A profile-pool winner
+    // may still improve after selection, subject to its own profile guards.
+    if response
+        .summary
+        .partition
+        .as_ref()
+        .is_some_and(|p| p.applied)
+        || response.solutions.is_empty()
+    {
+        return Ok(response);
+    }
+    // On uniform stock, less than one sheet of waste already rules
+    // out a reduction by area. This cheap estimate selects a worker
+    // only. The solver still checks its own integer bounds.
+    let tiny_nested = req.params.engine == Some(Engine::Heuristic)
+        && req.params.cut_quality != Some(CutQuality::Max)
+        && req.params.layout_mode == Some(LayoutMode::Nested)
+        && req.params.include_svg == Some(false)
+        && req.params.partition.is_none()
+        && req.params.profile_pool.is_none()
+        && response.unplaced_items.is_empty()
+        && req.params.group_shift.is_none()
+        && req.stock.len() == 1
+        && count <= 24
+        && (count < 10
+            || response.solutions.len() == 1
+            || response.summary.waste_percent * (response.solutions.len() as f64) < 100.0);
+    let finish = move || {
+        let refine = |mut result: OptimizeResponse| {
+            let mut refinement =
+                crate::packing::finish(&req, &result.solutions, None, &result.unplaced_items);
+            if req.stock.len() > 1 {
+                let current = refinement.as_deref().unwrap_or(&result.solutions);
+                if let Some(sheets) = stock::improve(&req, current) {
+                    refinement = Some(sheets);
+                }
+            }
+            if let Some(solutions) = refinement {
+                replace_layout(&req, &mut result, solutions);
+            }
+            result
+        };
+        let mut winner = refine(response);
+        if let Some(first) = retained {
+            // Reassignment can change the relative costs of two different
+            // groupings. Preserve the result available without a retry.
+            let over_budget = winner.unplaced_items.len() < first.unplaced_items.len()
+                && winner.solutions.len() > first.solutions.len();
+            let mut initial = refine(*first);
+            if retry_is_feasible(&req, &initial, &initial)
+                && (over_budget
+                    || !retry_is_feasible(&req, &winner, &initial)
+                    || !is_better_response(&req, &winner, &initial))
+            {
+                initial.summary.retry = winner.summary.retry.take();
+                return initial;
+            }
+        }
+        winner
+    };
+    if tiny_nested {
+        return Ok(finish());
+    }
+    crate::admission::blocking(finish)
+        .await
+        .map_err(|e| OptimizeError::Internal(format!("layout refinement failed: {e}")))
+}
+
+fn replace_layout(
+    req: &OptimizeRequest,
+    response: &mut OptimizeResponse,
+    mut sheets: Vec<Solution>,
+) {
+    let params = &req.params;
+    let gap = params.kerf_mm + params.spacing_mm;
+    let mut before = None;
+    let old_shift = response.summary.group_shift.take();
+    if let Some(options) = group_shift_options(params) {
+        let original = sheets.clone();
+        let mut shifts = apply_group_shift_postprocess(&mut sheets, gap, options);
+        if shifts.moves_applied > 0 && !crate::packing::safe_shift(req, &original, &sheets) {
+            sheets.clone_from(&original);
+            shifts = apply_group_shift_postprocess(
+                &mut sheets,
+                gap,
+                GroupShiftOptions {
+                    max_passes: 0,
+                    ..options
+                },
+            );
+        }
+        if response.artifacts.group_shift_before_svg.is_some() {
+            before = Some(original);
+        }
+        response.summary.group_shift = Some(shifts);
+    }
+    let old = std::mem::replace(&mut response.solutions, sheets);
+    if !profile_accepts_refinement(response, &old, gap) {
+        response.solutions = old;
+        response.summary.group_shift = old_shift;
+        return;
+    }
+    crate::packing::remove_recovered(&mut response.unplaced_items, &response.solutions);
+    let (count, stock, waste) = calculate_solution_stats(&response.solutions);
+    response.summary.used_stock_count = count;
+    response.summary.total_waste_area_mm2 = waste;
+    response.summary.waste_percent = if stock > 0.0 {
+        100.0 * waste / stock
+    } else {
+        0.0
+    };
+    if let Some(mut stats) = response.summary.candidate_selection.take() {
+        let stock = response_stock_pieces(response);
+        let winner = build_candidate(cut_optimizer_2d::Solution::from_components(0.0, stock, 0));
+        stats.source = "placement_refinement".to_string();
+        stats.candidates_total = stats.candidates_total.saturating_add(1);
+        stats.candidates_valid = stats.candidates_valid.saturating_add(1);
+        update_winner(&mut stats, &winner);
+        response.summary.candidate_selection = Some(stats);
+    }
+    if params.include_svg.unwrap_or(true) {
+        response.summary.remnant = Some(remnant_metrics(&response.solutions, REMNANT_GRID_MM));
+        let render = |s: &[Solution]| build_svg(s, &response.unplaced_items, &params.trim_mm, gap);
+        response.artifacts = Artifacts {
+            svg: Some(render(&response.solutions)),
+            group_shift_before_svg: before.as_ref().map(|b| render(b)),
+            group_shift_diff_svg: before
+                .as_ref()
+                .map(|b| build_group_shift_diff_svg(b, &response.solutions, &params.trim_mm)),
+        };
+    }
+}
+
+// Keep the winning seed and penalties. At equal sheet count the
+// post-selection layout must remain eligible for the lead and rescue
+// guards. On a valid incumbent the region and corridor ranking must
+// also hold. A through-cut repair can take priority over region count.
+fn profile_accepts_refinement(response: &mut OptimizeResponse, old: &[Solution], gap: f64) -> bool {
+    let Some(mut stats) = response.summary.profile_pool.take() else {
+        return true;
+    };
+    let lead = response_lead_util_pct(response);
+    let visual = response_waste_regions(response, 0.0);
+    let regions = response_waste_regions(response, gap);
+    let corner = response_max_corner_mm2(response);
+    let opportunity = response_group_shift_opportunity_after_mm2(response);
+    let delta = response_group_shift_opportunity_delta_mm2(response);
+    let contact = response_group_shift_contact_gain_mm(response);
+    let repair = response.summary.layout_mode == LayoutMode::Guillotine
+        && old
+            .iter()
+            .any(|s| !crate::packing::sliceable(&s.placements, gap));
+    let floor = stats
+        .rescue_accept_min_max_corner_mm2
+        .unwrap_or(0.0)
+        .min(stats.winner_max_corner_mm2);
+    let zones = (visual, regions);
+    let old_zones = (
+        stats.winner_visual_waste_regions,
+        stats.winner_waste_regions,
+    );
+    let accepted = corner >= floor
+        && (response.solutions.len() < old.len()
+            || (lead + 1e-9 >= stats.winner_lead_util_pct
+                && (repair
+                    || zones < old_zones
+                    || (zones == old_zones
+                        && opportunity <= stats.winner_group_shift_opportunity_after_mm2
+                        && contact >= stats.winner_group_shift_contact_gain_mm
+                        && delta >= stats.winner_group_shift_opportunity_delta_mm2))));
+    if accepted {
+        stats.winner_lead_util_pct = lead;
+        stats.winner_visual_waste_regions = visual;
+        stats.winner_waste_regions = regions;
+        stats.winner_max_corner_mm2 = corner;
+        stats.winner_group_shift_opportunity_after_mm2 = opportunity;
+        stats.winner_group_shift_opportunity_delta_mm2 = delta;
+        stats.winner_group_shift_contact_gain_mm = contact;
+    }
+    response.summary.profile_pool = Some(stats);
+    accepted
+}
+
+async fn optimize_request_internal(
+    req: &OptimizeRequest,
     config: &AppConfig,
     mode: SolveMode,
 ) -> Result<OptimizeResponse, OptimizeError> {
     let layout_mode = req.params.layout_mode.unwrap_or(LayoutMode::Guillotine);
     let include_svg = req.params.include_svg.unwrap_or(true);
     let used_seed = req.params.seed.unwrap_or_else(generate_seed);
-    if layout_mode == LayoutMode::VacuumTable {
-        return optimize_vacuum_request(&req, include_svg, used_seed);
-    }
     if matches!(mode, SolveMode::Default)
         && req
             .params
@@ -252,7 +501,7 @@ async fn optimize_request_internal(
     {
         return optimize_profile_pool(req, config, used_seed).await;
     }
-    let prepared = prepare_input(&req)?;
+    let prepared = prepare_input(req)?;
 
     let time_limit_ms = req
         .params
@@ -339,7 +588,7 @@ async fn optimize_request_internal(
         if let Some(partition_cfg) = &req.params.partition {
             if partition_cfg.enabled.unwrap_or(true) {
                 let (outcome, telemetry) =
-                    run_partitioned(&req, &prepared, layout_mode, used_seed, time_limit_ms).await?;
+                    run_partitioned(req, &prepared, layout_mode, used_seed, time_limit_ms).await?;
                 partitioned_outcome = outcome;
                 partition_telemetry = Some(telemetry);
             }
@@ -348,7 +597,7 @@ async fn optimize_request_internal(
 
     let run_outcome = match (partitioned_outcome, mode) {
         (Some(outcome), _) => outcome,
-        (None, SolveMode::Default) => match &req.params.portfolio {
+        (None, SolveMode::Default | SolveMode::CutTreeRetry) => match &req.params.portfolio {
             Some(portfolio_cfg) if portfolio_cfg.enabled.unwrap_or(true) => {
                 let deadline_ms = portfolio_cfg.deadline_ms.unwrap_or(time_limit_ms).max(100);
                 let candidates = portfolio_cfg
@@ -356,7 +605,7 @@ async fn optimize_request_internal(
                     .unwrap_or(PORTFOLIO_DEFAULT_CANDIDATES)
                     .clamp(1, PORTFOLIO_MAX_CANDIDATES);
                 run_portfolio_anytime(
-                    &req,
+                    req,
                     &prepared,
                     layout_mode,
                     used_seed,
@@ -368,11 +617,15 @@ async fn optimize_request_internal(
             }
             _ => {
                 run_restarts_with_budget(
-                    &req,
+                    req,
                     &prepared,
                     standard_restart_plan.effective_restarts,
                     standard_restart_plan.fallback_slice_ms,
-                    layout_mode,
+                    if matches!(mode, SolveMode::CutTreeRetry) {
+                        LayoutMode::Nested
+                    } else {
+                        layout_mode
+                    },
                     used_seed,
                     time_limit_ms,
                     true,
@@ -400,7 +653,7 @@ async fn optimize_request_internal(
                 .unwrap_or(BEAM_DEFAULT_BRANCH_FACTOR)
                 .clamp(1, 8);
             run_beam_anytime(
-                &req,
+                req,
                 &prepared,
                 layout_mode,
                 used_seed,
@@ -440,7 +693,7 @@ async fn optimize_request_internal(
                 .unwrap_or(ALNS_DEFAULT_REACTION)
                 .clamp(0.0001, 1.0);
             run_alns_anytime(
-                &req,
+                req,
                 &prepared,
                 layout_mode,
                 used_seed,
@@ -459,7 +712,7 @@ async fn optimize_request_internal(
     let time_ms = start.elapsed().as_millis() as u64;
 
     Ok(build_response_from_outcome(
-        &req,
+        req,
         &prepared,
         run_outcome,
         time_ms,
@@ -545,7 +798,7 @@ fn optimize_vacuum_request(
 /// free region (mm2 and as a fraction of all free area), and the mean per-sheet
 /// largest-free fraction. Unlike `bbox_void` this measures *connectivity* — it
 /// distinguishes one big reusable offcut from many staircase notches of the same
-/// total area. O(cells); called once at response build, never in the hot loop.
+/// total area. The grid is compressed at occupancy boundaries.
 const REMNANT_GRID_MM: f64 = 20.0;
 
 fn remnant_metrics(solutions: &[Solution], grid_mm: f64) -> RemnantTelemetry {
@@ -570,60 +823,19 @@ fn remnant_metrics(solutions: &[Solution], grid_mm: f64) -> RemnantTelemetry {
         }
         let nx = ((uw / grid_mm) as usize).max(1);
         let ny = ((uh / grid_mm) as usize).max(1);
-        let mut occ = vec![false; nx * ny];
-        for p in &sol.placements {
-            let px0 = ((p.x_mm / grid_mm).floor().max(0.0)) as usize;
-            let py0 = ((p.y_mm / grid_mm).floor().max(0.0)) as usize;
-            let px1 = (((p.x_mm + p.width_mm) / grid_mm).ceil() as usize).min(nx);
-            let py1 = (((p.y_mm + p.height_mm) / grid_mm).ceil() as usize).min(ny);
-            for gy in py0..py1 {
-                for gx in px0..px1 {
-                    occ[gy * nx + gx] = true;
-                }
-            }
-        }
-
-        // Flood-fill empty cells into connected regions.
-        let mut seen = vec![false; nx * ny];
-        let mut sheet_free_cells: u64 = 0;
-        let mut sheet_largest: u64 = 0;
-        let mut stack: Vec<usize> = Vec::new();
-        for start in 0..nx * ny {
-            if occ[start] || seen[start] {
-                continue;
-            }
-            free_fragments += 1;
-            seen[start] = true;
-            stack.push(start);
-            let mut size: u64 = 0;
-            while let Some(c) = stack.pop() {
-                size += 1;
-                let cy = c / nx;
-                let cx = c % nx;
-                let push = |idx: usize, seen: &mut [bool], stack: &mut Vec<usize>| {
-                    if !occ[idx] && !seen[idx] {
-                        seen[idx] = true;
-                        stack.push(idx);
-                    }
-                };
-                if cx + 1 < nx {
-                    push(c + 1, &mut seen, &mut stack);
-                }
-                if cx > 0 {
-                    push(c - 1, &mut seen, &mut stack);
-                }
-                if cy + 1 < ny {
-                    push(c + nx, &mut seen, &mut stack);
-                }
-                if cy > 0 {
-                    push(c - nx, &mut seen, &mut stack);
-                }
-            }
-            sheet_free_cells += size;
-            sheet_largest = sheet_largest.max(size);
-            global_largest_cells = global_largest_cells.max(size);
-        }
-
+        let boxes = sol.placements.iter().map(|p| {
+            (
+                (p.x_mm / grid_mm).floor() as usize,
+                (p.y_mm / grid_mm).floor() as usize,
+                ((p.x_mm + p.width_mm) / grid_mm).ceil() as usize,
+                ((p.y_mm + p.height_mm) / grid_mm).ceil() as usize,
+            )
+        });
+        let regions = crate::packing::regions::regions(nx, ny, boxes, 1);
+        let sheet_free_cells = regions.total;
+        let sheet_largest = regions.largest;
+        free_fragments += regions.count;
+        global_largest_cells = global_largest_cells.max(sheet_largest);
         total_free_cells += sheet_free_cells;
         if sheet_free_cells > 0 {
             sheet_frac_sum += sheet_largest as f64 / sheet_free_cells as f64;
@@ -797,7 +1009,7 @@ fn preset_rescue_accept_min_max_corner_mm2(preset: ProfilePoolPreset) -> Option<
 }
 
 async fn optimize_profile_pool(
-    req: OptimizeRequest,
+    req: &OptimizeRequest,
     config: &AppConfig,
     base_seed: u64,
 ) -> Result<OptimizeResponse, OptimizeError> {
@@ -845,7 +1057,7 @@ async fn optimize_profile_pool(
 
     for &zone_penalty in &profiles {
         record_profile_pool_candidate_result(
-            run_profile_pool_candidate(&req, config, base_seed, zone_penalty, fill_penalty, false)
+            run_profile_pool_candidate(req, config, base_seed, zone_penalty, fill_penalty, false)
                 .await,
             &mut candidates,
             &mut timed_out,
@@ -881,7 +1093,7 @@ async fn optimize_profile_pool(
             rescue_zone_penalties_used.push(zone_penalty);
             record_profile_pool_candidate_result(
                 run_profile_pool_candidate(
-                    &req,
+                    req,
                     config,
                     base_seed,
                     zone_penalty,
@@ -900,15 +1112,8 @@ async fn optimize_profile_pool(
             seed_offsets_used.push(*offset);
             for &zone_penalty in &profiles {
                 record_profile_pool_candidate_result(
-                    run_profile_pool_candidate(
-                        &req,
-                        config,
-                        seed,
-                        zone_penalty,
-                        fill_penalty,
-                        true,
-                    )
-                    .await,
+                    run_profile_pool_candidate(req, config, seed, zone_penalty, fill_penalty, true)
+                        .await,
                     &mut candidates,
                     &mut timed_out,
                     &mut failed,
@@ -986,7 +1191,7 @@ async fn run_profile_pool_candidate(
     profile_req.params.ga_override = Some(ga_override);
 
     let response = Box::pin(optimize_request_internal(
-        profile_req,
+        &profile_req,
         config,
         SolveMode::Default,
     ))
@@ -1200,9 +1405,10 @@ fn response_waste_regions(resp: &OptimizeResponse, gap_mm: f64) -> u32 {
 }
 
 fn response_max_corner_mm2(resp: &OptimizeResponse) -> f64 {
+    let mut edges = Vec::new();
     response_stock_pieces(resp)
         .iter()
-        .map(corner_free_rect_area)
+        .map(|s| corner_free_rect_area(s, &mut edges))
         .max()
         .map(from_area_units)
         .unwrap_or(0.0)
@@ -1351,14 +1557,11 @@ fn assess_failure(resp: &OptimizeResponse) -> Option<FailureMode> {
     let max_util = utils.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let range = max_util - min_util;
 
-    // "Too many sheets" is the worst case — it means we failed to find a
-    // 4-sheet solution at all.  Switch to nested mode to find a tighter
-    // packing.
+    // Large jobs get another seed in the requested cut model.
     if n_sheets >= 5 {
         return Some(FailureMode::TooManySheets { sheets: n_sheets });
     }
-    // Very lumpy: one sheet is much looser than the others.  Try a
-    // different search strategy (nested mode).
+    // Very lumpy: one sheet is much looser than the others.
     if min_util < 88.0 {
         return Some(FailureMode::VeryLumpy { min_util, range });
     }
@@ -1397,14 +1600,14 @@ fn choose_strategy(
                 _ => "different_seed",
             }
         }
-        FailureMode::TooManySheets { .. } => "switch_to_nested",
+        FailureMode::TooManySheets { .. } => "different_seed",
         FailureMode::VeryLumpy { .. } => {
             // First retry: rebalance when enabled (the very-lumpy sheet is a
-            // partition defect), else nested mode (often finds a tighter
-            // pack).  Second+ retry: more restarts in the same mode.
+            // partition defect), otherwise vary the seed. Always retain the
+            // requested cutting mode, including the guillotine default.
             match retry_idx {
                 1 if rebalance_enabled => "rebalance",
-                1 => "switch_to_nested",
+                1 => "different_seed",
                 _ => "more_restarts",
             }
         }
@@ -1416,10 +1619,6 @@ fn apply_strategy(req: &mut OptimizeRequest, strategy: &str, retry_idx: usize) {
     let current_seed = req.params.seed.unwrap_or(0);
     match strategy {
         "different_seed" => {
-            req.params.seed = Some(current_seed.wrapping_add(seed_offset));
-        }
-        "switch_to_nested" => {
-            req.params.layout_mode = Some(LayoutMode::Nested);
             req.params.seed = Some(current_seed.wrapping_add(seed_offset));
         }
         "more_restarts" => {
@@ -1449,21 +1648,105 @@ fn response_score(resp: &OptimizeResponse) -> (i32, f64, f64) {
     (resp.summary.used_stock_count as i32, -min_util, range)
 }
 
-fn is_better_response(a: &OptimizeResponse, b: &OptimizeResponse) -> bool {
-    response_score(a) < response_score(b)
+// Compare the same physical material as prepare_input, independently of
+// floating point summation order when a retry permutes the stock.
+fn stock_area_units(sheets: &[Solution]) -> Option<u128> {
+    let mut total = 0u128;
+    for sheet in sheets {
+        let t = sheet.trim_mm;
+        let width = to_units(sheet.width_mm)
+            .ok()?
+            .checked_sub(to_units(t.left).ok()?)?
+            .checked_sub(to_units(t.right).ok()?)?;
+        let height = to_units(sheet.height_mm)
+            .ok()?
+            .checked_sub(to_units(t.top).ok()?)?
+            .checked_sub(to_units(t.bottom).ok()?)?;
+        total = total.checked_add(area(width, height))?;
+    }
+    Some(total)
+}
+
+fn waste_units(sheets: &[Solution]) -> Option<u128> {
+    let mut remaining = stock_area_units(sheets)?;
+    for p in sheets.iter().flat_map(|s| &s.placements) {
+        remaining = remaining.checked_sub(area(
+            to_units(p.width_mm).ok()?,
+            to_units(p.height_mm).ok()?,
+        ))?;
+    }
+    Some(remaining)
+}
+
+fn is_better_response(req: &OptimizeRequest, a: &OptimizeResponse, b: &OptimizeResponse) -> bool {
+    // retry_is_feasible also requires a's missing instances to be a
+    // subset of b's. Recovery must fit in the original sheet budget.
+    let recovered = a.unplaced_items.len() < b.unplaced_items.len();
+    if a.unplaced_items.len() > b.unplaced_items.len()
+        || (recovered && a.solutions.len() > b.solutions.len())
+    {
+        return false;
+    }
+    if a.solutions.is_empty() || b.solutions.is_empty() {
+        return !a.solutions.is_empty();
+    }
+    if req.stock.len() > 1 {
+        let (Some(x), Some(y)) = (waste_units(&a.solutions), waste_units(&b.solutions)) else {
+            return false;
+        };
+        let n = a.summary.used_stock_count;
+        let m = b.summary.used_stock_count;
+        if (n, x) != (m, y) {
+            return is_better_stats(n, x, m, y, &req.params.objective);
+        }
+    }
+    recovered || response_score(a) < response_score(b)
 }
 
 fn is_response_ok(resp: &OptimizeResponse) -> bool {
     assess_failure(resp).is_none()
 }
 
+// A retry must retain all placements already delivered. A lower sheet
+// count caused by dropping pieces at a quantity limit is not an improvement.
+fn retry_is_feasible(
+    req: &OptimizeRequest,
+    attempt: &OptimizeResponse,
+    old: &OptimizeResponse,
+) -> bool {
+    if !attempt.unplaced_items.is_empty() {
+        let missing: std::collections::HashSet<_> = old
+            .unplaced_items
+            .iter()
+            .map(|p| (&p.item_id, p.instance))
+            .collect();
+        if attempt
+            .unplaced_items
+            .iter()
+            .any(|p| !missing.contains(&(&p.item_id, p.instance)))
+        {
+            return false;
+        }
+    }
+    let mode = req.params.layout_mode.unwrap_or(LayoutMode::Guillotine);
+    let gap = req.params.kerf_mm + req.params.spacing_mm;
+    attempt.summary.layout_mode == mode
+        && attempt
+            .solutions
+            .iter()
+            .all(|s| crate::packing::valid_sheet(s, gap, mode == LayoutMode::Guillotine))
+}
+
 async fn optimize_with_smart_retry(
-    req: OptimizeRequest,
+    req: &OptimizeRequest,
     config: &AppConfig,
     max_attempts: usize,
-) -> Result<OptimizeResponse, OptimizeError> {
+) -> Result<(OptimizeResponse, Option<Box<OptimizeResponse>>), OptimizeError> {
     // Attempt 1: original params.
-    let mut best = optimize_request_internal(req.clone(), config, SolveMode::Default).await?;
+    let mut best = optimize_request_internal(req, config, SolveMode::Default).await?;
+    let mut retained = None;
+    let initial_missing = best.unplaced_items.len();
+    let initial_sheets = best.solutions.len();
     let initial_failure = assess_failure(&best);
 
     // V8a: a successfully applied dense-first partition is the intended
@@ -1477,12 +1760,12 @@ async fn optimize_with_smart_retry(
         .map(|p| p.applied)
         .unwrap_or(false)
     {
-        return Ok(best);
+        return Ok((best, retained));
     }
 
     // If attempt 1 already passes, no retry needed.
     if initial_failure.is_none() {
-        return Ok(best);
+        return Ok((best, retained));
     }
 
     let rebalance_enabled = req
@@ -1503,7 +1786,7 @@ async fn optimize_with_smart_retry(
         let current_failure = assess_failure(&best).unwrap();
         let mut strategy = choose_strategy(&current_failure, retry_idx, rebalance_enabled);
         if strategy == "rebalance" {
-            match rebalance_attempt(&req, &best, retry_idx).await? {
+            match rebalance_attempt(req, &best, retry_idx).await? {
                 Some(attempt) => {
                     strategies.push("rebalance".to_string());
                     // Dense-first acceptance: the rebalance intentionally
@@ -1511,7 +1794,9 @@ async fn optimize_with_smart_retry(
                     // is judged by dense_score, not the balance score.  An
                     // accepted rebalance is terminal — further balance-driven
                     // retries would only undo it.
-                    if dense_score(&attempt) < dense_score(&best) {
+                    if dense_score(&attempt) < dense_score(&best)
+                        && retry_is_feasible(req, &attempt, &best)
+                    {
                         best = attempt;
                         break;
                     }
@@ -1524,9 +1809,49 @@ async fn optimize_with_smart_retry(
         }
         let mut req_retry = req.clone();
         apply_strategy(&mut req_retry, strategy, retry_idx);
-        let attempt = optimize_request_internal(req_retry, config, SolveMode::Default).await?;
-        strategies.push(strategy.to_string());
-        if is_better_response(&attempt, &best) {
+        // Preserve the original retry's alternative placement order on
+        // plain GA jobs without changing the requested cut mode. A nested
+        // construction is only a proposal until every sheet has a cut tree.
+        let alternate = strategy == "different_seed"
+            && matches!(
+                current_failure,
+                FailureMode::TooManySheets { .. } | FailureMode::VeryLumpy { .. }
+            )
+            && req.params.layout_mode.unwrap_or(LayoutMode::Guillotine) == LayoutMode::Guillotine
+            && req.params.engine != Some(Engine::Heuristic)
+            && req.params.profile_pool.is_none()
+            && req.params.partition.is_none()
+            && req.params.portfolio.is_none();
+        let mode = if alternate {
+            SolveMode::CutTreeRetry
+        } else {
+            SolveMode::Default
+        };
+        strategies.push(
+            if alternate {
+                "maxrects_cut_tree"
+            } else {
+                strategy
+            }
+            .to_string(),
+        );
+        let attempt = match optimize_request_internal(&req_retry, config, mode).await {
+            Ok(attempt) => attempt,
+            // A failed alternative cannot invalidate an existing solution.
+            Err(OptimizeError::Timeout | OptimizeError::Constraint { .. }) if alternate => continue,
+            Err(error) => return Err(error),
+        };
+        // A later tie in coverage cannot undo an earlier recovery's
+        // sheet limit when min_waste prefers smaller formats.
+        if attempt.unplaced_items.len() < initial_missing
+            && attempt.solutions.len() > initial_sheets
+        {
+            continue;
+        }
+        if is_better_response(req, &attempt, &best) && retry_is_feasible(req, &attempt, &best) {
+            if retained.is_none() && req.stock.len() > 1 && stock::eligible(req, &best.solutions) {
+                retained = Some(Box::new(best));
+            }
             best = attempt;
         }
     }
@@ -1538,7 +1863,7 @@ async fn optimize_with_smart_retry(
         strategies,
         initial_failure: initial_failure.map(|f| f.description()),
     });
-    Ok(best)
+    Ok((best, retained))
 }
 
 // ---------------------------------------------------------------------------
@@ -1567,18 +1892,7 @@ async fn run_subset(
     seed: u64,
     budget_ms: u64,
 ) -> Result<Option<(Candidate, u32)>, OptimizeError> {
-    let sub_prepared = PreparedInput {
-        stock_pieces: prepared.stock_pieces.clone(),
-        cut_pieces: group
-            .iter()
-            .map(|&i| prepared.cut_pieces[i].clone())
-            .collect(),
-        instance_map: prepared.instance_map.clone(),
-        stock_map: prepared.stock_map.clone(),
-        trim: prepared.trim,
-        cut_width: prepared.cut_width,
-        oversized_items: Vec::new(),
-    };
+    let sub_prepared = prepared.subset(group);
     let restarts: u64 = 4;
     let slice_ms = (budget_ms / restarts).max(MIN_SLICE_MS);
     match run_restarts_with_budget(
@@ -1941,64 +2255,16 @@ fn build_column_candidates(
 /// metric closely enough to rank candidates by waste fragmentation.
 fn waste_region_count(stock: &cut_optimizer_2d::ResultStockPiece, gap: usize) -> u32 {
     const CELL: usize = 10_000; // 10mm in vendor units
-    let nx = stock.width / CELL;
-    let ny = stock.length / CELL;
-    if nx == 0 || ny == 0 {
-        return 0;
-    }
-    let mut occ = vec![false; nx * ny];
-    for p in &stock.cut_pieces {
-        let x0 = p.x.saturating_sub(gap);
-        let y0 = p.y.saturating_sub(gap);
-        let x1 = (p.x + p.width + gap).min(stock.width);
-        let y1 = (p.y + p.length + gap).min(stock.length);
-        let i0 = x0 / CELL;
-        let j0 = y0 / CELL;
-        let i1 = (x1.saturating_sub(1) / CELL).min(nx - 1);
-        let j1 = (y1.saturating_sub(1) / CELL).min(ny - 1);
-        for j in j0..=j1 {
-            for i in i0..=i1 {
-                occ[j * nx + i] = true;
-            }
-        }
-    }
-    let mut seen = vec![false; nx * ny];
-    let mut regions = 0_u32;
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    for j in 0..ny {
-        for i in 0..nx {
-            if occ[j * nx + i] || seen[j * nx + i] {
-                continue;
-            }
-            let mut cells = 0_u64;
-            stack.push((i, j));
-            seen[j * nx + i] = true;
-            while let Some((ci, cj)) = stack.pop() {
-                cells += 1;
-                if ci > 0 && !occ[cj * nx + ci - 1] && !seen[cj * nx + ci - 1] {
-                    seen[cj * nx + ci - 1] = true;
-                    stack.push((ci - 1, cj));
-                }
-                if ci + 1 < nx && !occ[cj * nx + ci + 1] && !seen[cj * nx + ci + 1] {
-                    seen[cj * nx + ci + 1] = true;
-                    stack.push((ci + 1, cj));
-                }
-                if cj > 0 && !occ[(cj - 1) * nx + ci] && !seen[(cj - 1) * nx + ci] {
-                    seen[(cj - 1) * nx + ci] = true;
-                    stack.push((ci, cj - 1));
-                }
-                if cj + 1 < ny && !occ[(cj + 1) * nx + ci] && !seen[(cj + 1) * nx + ci] {
-                    seen[(cj + 1) * nx + ci] = true;
-                    stack.push((ci, cj + 1));
-                }
-            }
-            // 5000 mm^2 = 50 cells of 10x10mm.
-            if cells >= 50 {
-                regions += 1;
-            }
-        }
-    }
-    regions
+    let boxes = stock.cut_pieces.iter().map(|p| {
+        (
+            p.x.saturating_sub(gap) / CELL,
+            p.y.saturating_sub(gap) / CELL,
+            (p.x + p.width + gap).div_ceil(CELL),
+            (p.y + p.length + gap).div_ceil(CELL),
+        )
+    });
+    // 5,000 mm² = 50 cells of 10 × 10 mm.
+    crate::packing::regions::regions(stock.width / CELL, stock.length / CELL, boxes, 50).count
 }
 
 fn candidate_waste_regions(candidate: &Candidate, gap: usize) -> u32 {
@@ -2222,14 +2488,10 @@ async fn run_partitioned(
             let this_budget = attempt_budget_ms.min((budget - peel_elapsed.min(budget)).max(200));
             let seed = base_seed
                 .wrapping_add(((peel_idx << 8) + attempt_idx + 1).wrapping_mul(SEED_STRIDE));
-            // V11: alternate guillotine/nested in peel attempts for non-last
-            // iterations.  Nested is not constrained by guillotine cuts and
-            // can pack the densest sheet more tightly, potentially raising
-            // lead util from 94% toward 95%+.  For the slack iteration we
-            // keep guillotine only (shelf/column constructors handle it).
-            let attempt_mode = if last_iteration {
-                layout_mode
-            } else if attempt_idx % 2 == 0 {
+            // Free-rectangle placement can propose a better subset for
+            // the next peel. The final through-cut check still applies to
+            // every frozen sheet, regardless of which constructor won.
+            let attempt_mode = if last_iteration || attempt_idx.is_multiple_of(2) {
                 layout_mode
             } else {
                 LayoutMode::Nested
@@ -2335,6 +2597,14 @@ async fn run_partitioned(
                 n_min_sheets
             )),
         ));
+    }
+
+    if layout_mode == LayoutMode::Guillotine
+        && frozen
+            .iter()
+            .any(|s| !crate::packing::stock_sliceable(s, prepared.cut_width))
+    {
+        return Ok((None, fallback("no_through_cut".to_string())));
     }
 
     let merged = cut_optimizer_2d::Solution::from_components(fitness, frozen, 0);
@@ -2665,18 +2935,51 @@ fn pick_best_candidate(
     kerf_gap_units: usize,
 ) -> Option<Candidate> {
     let mut best: Option<Candidate> = None;
+    let mut coordinates = Vec::new();
     for mut solution in set.solutions {
+        if crate::admission::cancelled() {
+            return None;
+        }
         counters.candidates_total = counters.candidates_total.saturating_add(1);
         if solution.fitness < 0.0 {
             counters.candidates_invalid_fitness =
                 counters.candidates_invalid_fitness.saturating_add(1);
             continue;
         }
+        // A translation cannot change the sheet count or unused area.
+        // On mixed stock larger sheet counts can use less material, so
+        // calculate the actual waste before skipping a MinWaste candidate.
+        if best.as_ref().is_some_and(|b| {
+            if solution.stock_pieces.len() <= b.used_stock_count as usize {
+                return false;
+            }
+            if matches!(objective, Objective::MinSheets) {
+                return true;
+            }
+            let mut waste = 0u128;
+            for stock in &solution.stock_pieces {
+                let used = stock
+                    .cut_pieces
+                    .iter()
+                    .fold(0u128, |a, p| a.saturating_add(area(p.width, p.length)));
+                waste = waste.saturating_add(area(stock.width, stock.length).saturating_sub(used));
+                if waste >= b.total_waste_area_units {
+                    return true;
+                }
+            }
+            false
+        }) {
+            counters.candidates_valid = counters.candidates_valid.saturating_add(1);
+            counters.candidates_rejected_primary_objective = counters
+                .candidates_rejected_primary_objective
+                .saturating_add(1);
+            continue;
+        }
         // V9.1: compact BEFORE building the candidate so corner_free_area and
         // the other tie-breakers compare candidates in their final (anchored)
         // geometry.  Previously only the winner was compacted, which made the
         // corner_free tie-break see pre-compaction noise.
-        compact_solution_guarded(&mut solution, kerf_gap_units);
+        compact_with_buffer(&mut solution, kerf_gap_units, &mut coordinates);
         let candidate = build_candidate(solution);
         counters.candidates_valid = counters.candidates_valid.saturating_add(1);
         best = match best {
@@ -2828,26 +3131,26 @@ fn try_repack_window(
     let mut pooled: Vec<CutPiece> = Vec::new();
     for &i in window {
         for placement in &sheets[i].cut_pieces {
-            let eid = placement.external_id?;
-            let original = prepared.cut_pieces.get(eid)?;
+            let local = prepared.local_index(placement.external_id?)?;
+            let original = &prepared.cut_pieces[local];
             pooled.push(original.clone());
         }
     }
     if pooled.is_empty() {
         return None;
     }
-    let pooled_count = pooled.len();
 
-    // Area lower bound: the pooled parts can never fit in `target` sheets if
-    // their raw area already exceeds the target capacity. Prunes the (many)
-    // hopeless windows before any packing work — this is what keeps the
-    // O(M^2) pair scan cheap.
-    let usable_area = sw as u128 * sl as u128;
-    let pooled_area: u128 = pooled
-        .iter()
-        .map(|p| p.width as u128 * p.length as u128)
-        .sum();
-    if pooled_area > usable_area.saturating_mul(target as u128) {
+    // Before compaction, both FFD constructors separate rectangles
+    // along at least one axis. Their single-sided padded areas must
+    // therefore fit in the padded sheets, including the last kerf.
+    let gap = prepared.cut_width;
+    let padded = |w: usize, h: usize| area(w.saturating_add(gap), h.saturating_add(gap));
+    let usable_area = padded(sw, sl);
+    let pooled_area = pooled.iter().fold(0u128, |acc, p| {
+        acc.saturating_add(padded(p.width, p.length))
+    });
+    let lower = pooled_area.div_ceil(usable_area);
+    if lower > target as u128 {
         return None;
     }
 
@@ -2860,38 +3163,42 @@ fn try_repack_window(
     };
 
     let all_placed = |sol: &cut_optimizer_2d::Solution| -> bool {
-        let placed: usize = sol.stock_pieces.iter().map(|s| s.cut_pieces.len()).sum();
-        placed == pooled_count && sol.stock_pieces.len() <= target
+        if sol.stock_pieces.len() > target
+            || sol
+                .stock_pieces
+                .iter()
+                .map(|s| s.cut_pieces.len())
+                .sum::<usize>()
+                != pooled.len()
+        {
+            return false;
+        }
+        // A matching count alone cannot detect a substituted copy.
+        // Do this only for successful proposals, outside the hot FFD loop.
+        let mut expected: Vec<_> = pooled.iter().map(|p| p.external_id).collect();
+        let mut actual: Vec<_> = sol
+            .stock_pieces
+            .iter()
+            .flat_map(|s| s.cut_pieces.iter().map(|p| p.external_id))
+            .collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        actual == expected
     };
 
     // 1. Instant multi-variant FFD construction.
     let mut ffd = Optimizer::new();
+    if let Some(stop) = crate::admission::signal() {
+        ffd.set_ga_cancellation(stop);
+    }
     ffd.set_random_seed(seed)
         .set_cut_width(prepared.cut_width)
         .add_stock_pieces(std::iter::once(stock))
         .add_cut_pieces(pooled.iter().cloned());
-    let solutions = match layout_mode {
-        LayoutMode::Nested => ffd.build_nested_heuristic(),
-        LayoutMode::Guillotine => ffd.build_guillotine_heuristic(),
-        LayoutMode::VacuumTable => ffd.build_nested_heuristic(),
-    };
-    let mut best: Option<cut_optimizer_2d::Solution> = None;
-    for sol in solutions {
-        if !all_placed(&sol) {
-            continue;
-        }
-        best = Some(match best {
-            Some(cur)
-                if cur.stock_pieces.len() < sol.stock_pieces.len()
-                    || (cur.stock_pieces.len() == sol.stock_pieces.len()
-                        && cur.fitness >= sol.fitness) =>
-            {
-                cur
-            }
-            _ => sol,
-        });
-    }
-    if let Some(sol) = best {
+    if let Some(sol) = ffd
+        .build_window_placement(layout_mode == LayoutMode::Guillotine, lower as usize)
+        .filter(all_placed)
+    {
         return Some(sol.stock_pieces);
     }
 
@@ -2902,6 +3209,9 @@ fn try_repack_window(
     if window_ga_ms > 0 {
         let epochs = (window_ga_ms / 2).clamp(50, 1000) as u32;
         let mut ga = Optimizer::new();
+        if let Some(stop) = crate::admission::signal() {
+            ga.set_ga_cancellation(stop);
+        }
         ga.set_random_seed(seed.wrapping_add(7))
             .set_cut_width(prepared.cut_width)
             .set_ga_epochs(epochs)
@@ -2945,7 +3255,7 @@ fn consolidate_underfull_sheets(
     };
 
     for pass in 0..cfg.max_passes {
-        if started.elapsed().as_millis() as u64 >= deadline_ms {
+        if crate::admission::cancelled() || started.elapsed().as_millis() as u64 >= deadline_ms {
             break;
         }
         tel.passes = pass + 1;
@@ -2975,7 +3285,8 @@ fn consolidate_underfull_sheets(
 
         let mut improved = false;
         for (wi, (window, target)) in windows.into_iter().enumerate() {
-            if started.elapsed().as_millis() as u64 >= deadline_ms {
+            if crate::admission::cancelled() || started.elapsed().as_millis() as u64 >= deadline_ms
+            {
                 break;
             }
             tel.windows_tried += 1;
@@ -3066,6 +3377,10 @@ fn resolve_lns_config(req: &OptimizeRequest) -> Option<LnsConfig> {
     }
 }
 
+fn sheet_free_area(sheet: &cut_optimizer_2d::ResultStockPiece) -> u128 {
+    area(sheet.width, sheet.length).saturating_sub(sheet_used_area(sheet))
+}
+
 /// Largest single-sheet free area in a layout (capacity - placed area on the
 /// emptiest sheet). The LNS lateral-move objective: concentrating free area
 /// onto one sheet makes that sheet the next one a window can drain entirely.
@@ -3073,10 +3388,7 @@ fn max_sheet_free_area(solution: &cut_optimizer_2d::Solution) -> u128 {
     solution
         .stock_pieces
         .iter()
-        .map(|s| {
-            let cap = s.width as u128 * s.length as u128;
-            cap.saturating_sub(sheet_used_area(s))
-        })
+        .map(sheet_free_area)
         .max()
         .unwrap_or(0)
 }
@@ -3090,6 +3402,83 @@ fn xorshift64(state: &mut u64) -> u64 {
     x ^= x << 17;
     *state = x;
     x
+}
+
+fn window_priority(p: &CutPiece) -> u64 {
+    (p.width as u64).saturating_mul(p.length as u64)
+}
+
+// The constructor sorts by decreasing area, stably. Sheet order can
+// only change geometry when equal-area parts differ. Instance IDs do
+// not participate in the lateral-move objective (area per sheet).
+fn order_independent_windows(cuts: &[CutPiece]) -> bool {
+    let mut shapes = HashMap::new();
+    cuts.iter().all(|p| {
+        let shape = (p.width, p.length, p.can_rotate, p.pattern_direction);
+        *shapes.entry(window_priority(p)).or_insert(shape) == shape
+    })
+}
+
+// Keep the exploration path independent of the final through-cut
+// requirement. A lateral move can expose a sheet-saving window even
+// when that intermediate layout would be unsuitable for the saw.
+#[derive(Default)]
+struct LnsCutPlans {
+    cuttable: Option<Candidate>,
+    stable: Option<Candidate>,
+    last_move: u32,
+}
+
+impl LnsCutPlans {
+    fn has_cuts(plan: &Candidate, gap: usize) -> bool {
+        plan.solution
+            .stock_pieces
+            .iter()
+            .all(|sheet| crate::packing::stock_sliceable(sheet, gap))
+    }
+
+    fn remember(
+        &mut self,
+        current: Candidate,
+        next_count: usize,
+        gap: usize,
+        step: u32,
+        total: u32,
+    ) {
+        if next_count < current.solution.stock_pieces.len() {
+            // A checkpoint using more stock cannot win.
+            self.cuttable = None;
+            self.stable = None;
+        } else if Self::has_cuts(&current, gap) {
+            // Save a checkpoint after a quarter of the search without
+            // progress. At most four copies, none for short windows.
+            if step - self.last_move >= total.div_ceil(4).max(256) {
+                self.stable = Some(current.clone());
+            }
+            // The largest single-sheet free area increases with each
+            // accepted same-count move, so keep the latest usable plan.
+            self.cuttable = Some(current);
+        }
+        self.last_move = step;
+    }
+
+    fn choose(self, final_plan: Candidate, gap: usize) -> Candidate {
+        if let Some(previous) = self.cuttable {
+            if !Self::has_cuts(&final_plan, gap) {
+                return previous;
+            }
+        }
+        // Once the search is over, extra slack on one sheet no longer
+        // justifies both a smaller reusable corner and a larger envelope.
+        if let Some(stable) = self.stable {
+            if stable.corner_free_area_units > final_plan.corner_free_area_units
+                && stable.total_bbox_area_units < final_plan.total_bbox_area_units
+            {
+                return stable;
+            }
+        }
+        final_plan
+    }
 }
 
 /// V61: anytime Large-Neighborhood-Search polish. Each iteration destroys a
@@ -3112,16 +3501,40 @@ fn lns_refine(
     let mut rng = base_seed | 1; // xorshift needs a non-zero seed
     let mut cur_free = max_sheet_free_area(&candidate.solution);
 
-    for _ in 0..cfg.max_iters {
-        if started.elapsed().as_millis() as u64 >= deadline_ms {
+    let order_independent =
+        cfg.window_ga_ms == 0 && order_independent_windows(&prepared.cut_pieces);
+    let fixed_nested =
+        layout_mode == LayoutMode::Nested && !prepared.cut_pieces.iter().any(|p| p.can_rotate);
+    let profile = (cfg.window_ga_ms == 0).then(|| {
+        cut_optimizer_2d::WindowOpenings::new(
+            &prepared.stock_pieces,
+            &prepared.cut_pieces,
+            layout_mode == LayoutMode::Guillotine,
+        )
+    });
+    let mut tried = std::collections::HashSet::new();
+    let mut order = Vec::new();
+    let mut largest = Vec::new();
+    let mut plans = LnsCutPlans::default();
+    for step in 0..cfg.max_iters {
+        if crate::admission::cancelled() || started.elapsed().as_millis() as u64 >= deadline_ms {
             break;
         }
         let n = candidate.solution.stock_pieces.len();
         if n < 2 {
             break;
         }
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&i| sheet_used_area(&candidate.solution.stock_pieces[i]));
+        if order.is_empty() {
+            order.extend(0..n);
+            order.sort_by_key(|&i| sheet_used_area(&candidate.solution.stock_pieces[i]));
+            largest.clear();
+            largest.extend(candidate.solution.stock_pieces.iter().map(|s| {
+                s.cut_pieces
+                    .iter()
+                    .filter_map(|p| prepared.local_index(p.external_id?))
+                    .min_by_key(|&id| std::cmp::Reverse(window_priority(&prepared.cut_pieces[id])))
+            }));
+        }
 
         // Window = the emptiest sheet + (k-1) sheets sampled from the M least-full
         // others. Randomized so successive iterations explore different
@@ -3140,6 +3553,26 @@ fn lns_refine(
         }
         let kk = window.len();
         let seed = base_seed.wrapping_add(xorshift64(&mut rng));
+        // A failed attempt can only be reused until the current
+        // layout changes. Never cache a randomized per-window GA.
+        if let Some(keys) = profile.as_ref().filter(|_| tried.len() < 4096) {
+            let first = window
+                .iter()
+                .filter_map(|&i| largest[i])
+                .min_by_key(|&id| std::cmp::Reverse(window_priority(&prepared.cut_pieces[id])));
+            if let Some(openings) = first.and_then(|id| keys.key(seed, kk, id)) {
+                let mut members = window.clone();
+                if order_independent {
+                    members.sort_unstable();
+                }
+                if !tried.insert((members, openings)) {
+                    if n == 2 && fixed_nested {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
         // Repack into at most kk sheets: try_repack_window returns the
         // fewest-sheet packing, so this yields either an improvement (< kk) or a
         // same-count redistribution (== kk).
@@ -3154,22 +3587,62 @@ fn lns_refine(
         ) else {
             continue;
         };
+        // A translation cannot change the free area of a sheet. A
+        // same-count move must improve the maximum on a new sheet.
+        // Test that before copying and compacting the entire job.
+        if new_sheets.len() > kk
+            || (new_sheets.len() == kk && !new_sheets.iter().any(|s| sheet_free_area(s) > cur_free))
+        {
+            continue;
+        }
         let mut spliced = splice_window(&candidate.solution, &window, new_sheets);
         compact_solution_guarded(&mut spliced, kerf_gap_units);
-        let cand2 = build_candidate(spliced);
-        if cand2.used_stock_count < candidate.used_stock_count {
-            candidate = cand2;
-            cur_free = max_sheet_free_area(&candidate.solution);
-        } else if cand2.used_stock_count == candidate.used_stock_count {
-            let free2 = max_sheet_free_area(&cand2.solution);
-            if free2 > cur_free {
-                candidate = cand2;
-                cur_free = free2;
-            }
+        cur_free = max_sheet_free_area(&spliced);
+        if layout_mode == LayoutMode::Guillotine {
+            plans.remember(
+                candidate,
+                spliced.stock_pieces.len(),
+                kerf_gap_units,
+                step,
+                cfg.max_iters,
+            );
         }
+        candidate = build_candidate(spliced);
+        order.clear();
+        tried.clear();
     }
 
-    candidate
+    plans.choose(candidate, kerf_gap_units)
+}
+
+// Aborting a Tokio blocking task only prevents work that has not
+// started yet. Signal an active GA as well, even if the request future
+// is dropped. A flag belongs to exactly one attempt, including rescue.
+struct GaStop(Arc<AtomicBool>);
+
+impl Drop for GaStop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+async fn ga_slice<T: Send + 'static>(
+    ms: u64,
+    work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+) -> Result<Result<T, tokio::task::JoinError>, tokio::time::error::Elapsed> {
+    let stop = GaStop(Arc::new(AtomicBool::new(false)));
+    let flag = Arc::clone(&stop.0);
+    let mut handle = crate::admission::spawn(move || work(flag));
+    let _abort = crate::admission::AbortOnDrop(handle.abort_handle());
+    let result = tokio::time::timeout(Duration::from_millis(ms), &mut handle).await;
+    if result.is_err() {
+        drop(stop);
+        handle.abort();
+        // Wait for the current individual to finish and release the
+        // population before another attempt can consume the same slot.
+        let _ = handle.await;
+    }
+    result
 }
 
 async fn run_restarts_with_budget(
@@ -3188,11 +3661,6 @@ async fn run_restarts_with_budget(
     // V9.1: kerf+spacing gap in vendor units, used to compact every candidate
     // before ranking (see pick_best_candidate).
     let kerf_gap_units = ((req.params.kerf_mm + req.params.spacing_mm) * SCALE).round() as usize;
-    let mut best: Option<Candidate> = None;
-    let mut selection_counters = CandidateSelectionCounters {
-        top_k_requested: u32::try_from(ga_runtime.top_k).unwrap_or(u32::MAX),
-        ..Default::default()
-    };
     let mut timed_out = false;
     let mut budget_exhausted = false;
     let mut last_constraint: Option<OptimizeError> = None;
@@ -3209,40 +3677,48 @@ async fn run_restarts_with_budget(
     let stock_templates = Arc::new(prepared.stock_pieces.clone());
     let cut_templates = Arc::new(prepared.cut_pieces.clone());
 
-    // H1/V55: seed `best` with a cheap synchronous FFD heuristic before the
-    // timed restart loop. On large jobs every GA slice can time out and abort
-    // (taking its in-task heuristic with it), leaving `best == None` and
-    // producing a 408 that discards a perfectly usable layout. Computing the
-    // heuristic up front guarantees the existing Ok+timeout_reason return path
-    // always has a valid partial solution to hand back instead of erroring.
-    {
+    // Keep an FFD result even when every GA restart times out. Large
+    // constructions and their geometry checks belong on the blocking
+    // pool so a batch cannot stall other requests or the health endpoint.
+    let objective = req.params.objective;
+    let cut_width = prepared.cut_width;
+    let seed_stocks = Arc::clone(&stock_templates);
+    let seed_parts = Arc::clone(&cut_templates);
+    let seed_candidate = move || {
+        let mut counters = CandidateSelectionCounters {
+            top_k_requested: u32::try_from(ga_runtime.top_k).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
         let mut seed_opt = Optimizer::new();
+        if let Some(stop) = crate::admission::signal() {
+            seed_opt.set_ga_cancellation(stop);
+        }
         seed_opt
             .set_random_seed(base_seed)
-            .set_cut_width(prepared.cut_width)
-            .add_stock_pieces(prepared.stock_pieces.iter().cloned())
-            .add_cut_pieces(prepared.cut_pieces.iter().cloned());
-        let heuristic_solutions = match layout_mode {
-            LayoutMode::Nested => seed_opt.build_nested_heuristic(),
-            LayoutMode::Guillotine => seed_opt.build_guillotine_heuristic(),
-            LayoutMode::VacuumTable => seed_opt.build_nested_heuristic(),
+            .set_cut_width(cut_width)
+            .add_stock_pieces(seed_stocks.iter().cloned())
+            .add_cut_pieces(seed_parts.iter().cloned());
+        let solutions = match layout_mode {
+            LayoutMode::Guillotine => seed_opt.build_guillotine_placements(),
+            LayoutMode::Nested | LayoutMode::VacuumTable => seed_opt.build_nested_placements(),
         };
-        if !heuristic_solutions.is_empty() {
-            let set = cut_optimizer_2d::SolutionSet {
-                solutions: heuristic_solutions,
-            };
-            if let Some(candidate) = pick_best_candidate(
-                set,
-                &req.params.objective,
-                &mut selection_counters,
-                kerf_gap_units,
-            ) {
-                best = Some(candidate);
-            }
-        }
-    }
+        let winner = pick_best_candidate(
+            cut_optimizer_2d::SolutionSet { solutions },
+            &objective,
+            &mut counters,
+            kerf_gap_units,
+        );
+        (winner, counters)
+    };
+    let (mut best, mut selection_counters) = if cut_templates.len() >= 64 {
+        crate::admission::blocking(seed_candidate)
+            .await
+            .map_err(|e| OptimizeError::Internal(format!("initial layout task failed: {e}")))?
+    } else {
+        seed_candidate()
+    };
 
-    // V58/H5: engine=heuristic short-circuits the GA entirely. The synchronous
+    // V58/H5: engine=heuristic short-circuits the GA entirely. The
     // multi-variant FFD seed above is already the answer, so return it
     // immediately instead of burning the time budget on a GA that (on large
     // jobs) cannot converge and would fall back to this same layout anyway.
@@ -3276,7 +3752,7 @@ async fn run_restarts_with_budget(
                 let seed = base_seed;
                 let kerf = kerf_gap_units;
                 let budget = total_budget_ms;
-                let join = tokio::task::spawn_blocking(move || {
+                let join = crate::admission::blocking(move || {
                     let (cand, tel) = match consolidate_cfg {
                         Some(cfg) => {
                             let (cand, tel) = consolidate_underfull_sheets(
@@ -3353,14 +3829,13 @@ async fn run_restarts_with_budget(
         let cut_templates = Arc::clone(&cut_templates);
         let cut_width = prepared.cut_width;
         let restart_idx = i;
-        let ga_runtime = ga_runtime;
-        let ga_fitness_config = ga_fitness_config;
 
-        let mut handle = tokio::task::spawn_blocking(move || {
+        let run = ga_slice(this_slice_ms, move |stop| {
             let diversified_stock = diversify_stock_order(&stock_templates, seed, restart_idx);
             let diversified_cut = diversify_cut_order(&cut_templates, seed, restart_idx);
             let mut optimizer = Optimizer::new();
             optimizer
+                .set_ga_cancellation(stop)
                 .set_random_seed(seed)
                 .set_cut_width(cut_width)
                 .set_ga_epochs(ga_runtime.epochs)
@@ -3390,9 +3865,9 @@ async fn run_restarts_with_budget(
             let mut combined = cut_optimizer_2d::SolutionSet { solutions: vec![] };
             if let Ok(set) = ga_set {
                 let mut heuristic_solutions = match mode {
-                    LayoutMode::Nested => optimizer.build_nested_heuristic(),
-                    LayoutMode::Guillotine => optimizer.build_guillotine_heuristic(),
-                    LayoutMode::VacuumTable => optimizer.build_nested_heuristic(),
+                    LayoutMode::Nested => optimizer.build_nested_placements(),
+                    LayoutMode::Guillotine => optimizer.build_guillotine_placements(),
+                    LayoutMode::VacuumTable => optimizer.build_nested_placements(),
                 };
                 combined.solutions.append(&mut heuristic_solutions);
                 combined.solutions.extend(set.solutions);
@@ -3400,9 +3875,8 @@ async fn run_restarts_with_budget(
                 combined = cut_optimizer_2d::SolutionSet { solutions: vec![] };
             }
             Ok(combined)
-        });
-
-        let run = tokio::time::timeout(Duration::from_millis(this_slice_ms), &mut handle).await;
+        })
+        .await;
         match run {
             Ok(join_result) => match join_result {
                 Ok(Ok(solution_set)) => {
@@ -3470,8 +3944,6 @@ async fn run_restarts_with_budget(
                 if first_timeout_at_restart.is_none() {
                     first_timeout_at_restart = Some((i + 1) as u32);
                 }
-                // Best-effort abort. The blocking task may still run to completion.
-                handle.abort();
                 // Do not launch more heavy tasks once one slice timed out.
                 break;
             }
@@ -3530,14 +4002,13 @@ async fn run_restarts_with_budget(
             let cut_templates = Arc::clone(&cut_templates);
             let cut_width = prepared.cut_width;
             let restart_idx = planned_restarts;
-            let ga_runtime = ga_runtime;
-            let ga_fitness_config = ga_fitness_config;
-            let mut rescue_handle = tokio::task::spawn_blocking(move || {
+            let rescue_run = ga_slice(rescue_budget, move |stop| {
                 let diversified_stock =
                     diversify_stock_order(&stock_templates, rescue_seed, restart_idx);
                 let diversified_cut = diversify_cut_order(&cut_templates, rescue_seed, restart_idx);
                 let mut optimizer = Optimizer::new();
                 optimizer
+                    .set_ga_cancellation(stop)
                     .set_random_seed(rescue_seed)
                     .set_cut_width(cut_width)
                     .set_ga_epochs(ga_runtime.epochs)
@@ -3559,13 +4030,10 @@ async fn run_restarts_with_budget(
                 } else {
                     run_optimizer()
                 }
-            });
-
-            let rescue_run =
-                tokio::time::timeout(Duration::from_millis(rescue_budget), &mut rescue_handle)
-                    .await;
-            match rescue_run {
-                Ok(join_result) => match join_result {
+            })
+            .await;
+            if let Ok(join_result) = rescue_run {
+                match join_result {
                     Ok(Ok(solution_set)) => {
                         restarts_used = restarts_used.saturating_add(1);
                         if let Some(candidate) = pick_best_candidate(
@@ -3622,9 +4090,6 @@ async fn run_restarts_with_budget(
                             "optimizer task failed in timeout rescue: {err}"
                         )));
                     }
-                },
-                Err(_) => {
-                    rescue_handle.abort();
                 }
             }
         }
@@ -4728,7 +5193,7 @@ fn prepare_input(req: &OptimizeRequest) -> Result<PreparedInput, OptimizeError> 
 
     let gap_mm = req.params.kerf_mm + req.params.spacing_mm;
 
-    for item in &req.items {
+    for (item, offset) in req.items_with_offsets() {
         // Check if item fits any stock sheet (considering trim and gap for cutting)
         let fits = item_fits_any_stock_public(item, &req.params.trim_mm, gap_mm, &req.stock);
 
@@ -4737,7 +5202,7 @@ fn prepare_input(req: &OptimizeRequest) -> Result<PreparedInput, OptimizeError> 
             for idx in 0..item.qty {
                 oversized_items.push(UnplacedItem {
                     item_id: item.id.clone(),
-                    instance: idx + 1,
+                    instance: offset + idx + 1,
                     width_mm: item.width_mm,
                     height_mm: item.height_mm,
                     reason: "oversized".to_string(),
@@ -4755,7 +5220,7 @@ fn prepare_input(req: &OptimizeRequest) -> Result<PreparedInput, OptimizeError> 
             let external_id = instance_map.len();
             instance_map.push(InstanceInfo {
                 item_id: item.id.clone(),
-                instance: idx + 1,
+                instance: offset + idx + 1,
                 pattern_direction: item.pattern_direction,
             });
 
@@ -4773,6 +5238,7 @@ fn prepare_input(req: &OptimizeRequest) -> Result<PreparedInput, OptimizeError> 
     Ok(PreparedInput {
         stock_pieces,
         cut_pieces,
+        local_by_external: None,
         instance_map,
         stock_map,
         trim: req.params.trim_mm,
@@ -4783,6 +5249,7 @@ fn prepare_input(req: &OptimizeRequest) -> Result<PreparedInput, OptimizeError> 
 
 fn map_optimizer_error(err: cut_optimizer_2d::Error, prepared: &PreparedInput) -> OptimizeError {
     match err {
+        cut_optimizer_2d::Error::Cancelled => OptimizeError::Timeout,
         cut_optimizer_2d::Error::NoFitForCutPiece(cut_piece) => {
             let item_info = cut_piece
                 .external_id
@@ -4816,6 +5283,13 @@ fn solution_violates_kerf(solution: &cut_optimizer_2d::Solution, kerf_gap_units:
             for j in (i + 1)..p.len() {
                 let a = &p[i];
                 let b = &p[j];
+                if a.x < b.x.saturating_add(b.width)
+                    && b.x < a.x.saturating_add(a.width)
+                    && a.y < b.y.saturating_add(b.length)
+                    && b.y < a.y.saturating_add(a.length)
+                {
+                    return true;
+                }
                 // Per-axis separation (0 when the ranges overlap on that axis).
                 let dx = (b.x as i64 - (a.x + a.width) as i64)
                     .max(a.x as i64 - (b.x + b.width) as i64)
@@ -4843,33 +5317,46 @@ fn compact_solution_guarded(
     solution: &mut cut_optimizer_2d::Solution,
     kerf_gap_units: usize,
 ) -> u32 {
-    let snapshot = solution.stock_pieces.clone();
+    compact_with_buffer(solution, kerf_gap_units, &mut Vec::new())
+}
+
+fn compact_with_buffer(
+    solution: &mut cut_optimizer_2d::Solution,
+    kerf_gap_units: usize,
+    snapshot: &mut Vec<(usize, usize)>,
+) -> u32 {
+    // Compaction only translates pieces. Keep coordinates in one buffer
+    // instead of cloning every sheet, the cuts and the vendor waste lists.
+    snapshot.clear();
+    snapshot.reserve(
+        solution
+            .stock_pieces
+            .iter()
+            .map(|s| s.cut_pieces.len())
+            .sum(),
+    );
+    for sheet in &solution.stock_pieces {
+        snapshot.extend(sheet.cut_pieces.iter().map(|p| (p.x, p.y)));
+    }
     let moved = compact_solution(solution, kerf_gap_units);
     if moved > 0 && solution_violates_kerf(solution, kerf_gap_units) {
-        solution.stock_pieces = snapshot;
+        for (piece, (x, y)) in solution
+            .stock_pieces
+            .iter_mut()
+            .flat_map(|s| &mut s.cut_pieces)
+            .zip(snapshot.iter().copied())
+        {
+            piece.x = x;
+            piece.y = y;
+        }
         return 0;
     }
     moved
 }
 
-/// Slide each cut piece on every sheet as far left and as far up as it can
-/// go while keeping the kerf gap from every other piece, then translate each
-/// sheet's bounding box to balance the four edge gaps.
-///
-/// Mutates the solution in place.  Returns the total number of pieces that
-/// were moved (a proxy for "how much the layout improved").
-///
-/// Two passes:
-/// 1. **Per-piece compaction** — for each piece, compute the leftmost x and
-///    topmost y it can occupy without colliding with any neighbour (using the
-///    kerf+spacing gap).  Iterate until fixed point so a single move can
-///    unlock further moves for other pieces.
-/// 2. **Bbox centering** — once pieces are tight against each other, shift the
-///    whole sheet's bounding box so the largest of the four edge gaps is
-///    minimised.  If the bbox already fills the sheet, this is a no-op.
-///
-/// This does NOT change which pieces are placed, only their (x, y).  After
-/// compaction `build_candidate` should be re-run to refresh the metrics.
+/// Slide left, then up, until the layout reaches a fixed point.
+/// Leave the parts anchored to the usable origin to keep an offcut
+/// at the far corner. Return the number of translations performed.
 fn compact_solution(solution: &mut cut_optimizer_2d::Solution, kerf_gap_units: usize) -> u32 {
     let mut total_moved: u32 = 0;
 
@@ -4908,6 +5395,9 @@ fn compact_solution(solution: &mut cut_optimizer_2d::Solution, kerf_gap_units: u
 
                 let mut min_x_lower_bound: usize = 0;
                 for j in 0..n {
+                    if min_x_lower_bound == cur_x {
+                        break;
+                    }
                     if i == j {
                         continue;
                     }
@@ -4941,6 +5431,9 @@ fn compact_solution(solution: &mut cut_optimizer_2d::Solution, kerf_gap_units: u
 
                 let mut min_y_lower_bound: usize = 0;
                 for j in 0..n {
+                    if min_y_lower_bound == cur_y {
+                        break;
+                    }
                     if i == j {
                         continue;
                     }
@@ -4982,40 +5475,29 @@ fn compact_solution(solution: &mut cut_optimizer_2d::Solution, kerf_gap_units: u
 }
 
 /// V9: largest free rectangle anchored at the bottom-right corner of a sheet.
-/// Candidate left boundaries are the right edges of pieces (plus 0); for each
-/// boundary L the rect spans x in [L, W] and its height is limited by the
-/// lowest piece bottom within that x-band. O(n^2), n is small (<= ~40).
-fn corner_free_rect_area(stock: &cut_optimizer_2d::ResultStockPiece) -> u128 {
-    let w = stock.width;
-    let h = stock.length;
-    if stock.cut_pieces.is_empty() {
-        return area(w, h);
+/// Sweep the right edges from right to left. At each edge only pieces
+/// extending strictly past it can limit the free height. For equal edges,
+/// only the first observation can improve the maximum. O(n log n).
+fn corner_free_rect_area(
+    stock: &cut_optimizer_2d::ResultStockPiece,
+    edges: &mut Vec<(usize, usize)>,
+) -> u128 {
+    let (w, h) = (stock.width, stock.length);
+    edges.clear();
+    edges.extend(
+        stock
+            .cut_pieces
+            .iter()
+            .filter(|p| p.x < w)
+            .map(|p| (p.x.saturating_add(p.width), p.y.saturating_add(p.length))),
+    );
+    edges.sort_unstable_by_key(|&(x, _)| std::cmp::Reverse(x));
+    let (mut depth, mut best) = (0, 0);
+    for &(x, y) in edges.iter() {
+        best = best.max(area(w.saturating_sub(x), h.saturating_sub(depth)));
+        depth = depth.max(y);
     }
-    let mut lefts: Vec<usize> = stock
-        .cut_pieces
-        .iter()
-        .map(|p| p.x.saturating_add(p.width))
-        .filter(|&r| r < w)
-        .collect();
-    lefts.push(0);
-    let mut best: u128 = 0;
-    for &l in &lefts {
-        // Height of the free band [l, w): sheet bottom minus the lowest piece
-        // bottom among pieces overlapping that band.
-        let mut max_bottom: usize = 0;
-        for p in &stock.cut_pieces {
-            let overlaps = p.x < w && p.x.saturating_add(p.width) > l;
-            if overlaps {
-                max_bottom = max_bottom.max(p.y.saturating_add(p.length));
-            }
-        }
-        let band_h = h.saturating_sub(max_bottom);
-        let rect = area(w.saturating_sub(l), band_h);
-        if rect > best {
-            best = rect;
-        }
-    }
-    best
+    best.max(area(w, h.saturating_sub(depth)))
 }
 
 fn build_candidate(solution: cut_optimizer_2d::Solution) -> Candidate {
@@ -5031,10 +5513,11 @@ fn build_candidate(solution: cut_optimizer_2d::Solution) -> Candidate {
     let mut sheet_utils_bps: Vec<u64> = Vec::with_capacity(solution.stock_pieces.len());
     // V9: total corner-anchored free rectangle area across sheets.
     let mut corner_free_area_units: u128 = 0;
+    let mut edges = Vec::new();
 
     for stock in &solution.stock_pieces {
         corner_free_area_units =
-            corner_free_area_units.saturating_add(corner_free_rect_area(stock));
+            corner_free_area_units.saturating_add(corner_free_rect_area(stock, &mut edges));
         let stock_area = area(stock.width, stock.length);
         let mut used_area: u128 = 0;
         let mut min_x: usize = usize::MAX;
@@ -5190,7 +5673,7 @@ fn build_candidate_selection_telemetry(
     counters: &CandidateSelectionCounters,
     winner: &Candidate,
 ) -> CandidateSelectionTelemetry {
-    CandidateSelectionTelemetry {
+    let mut stats = CandidateSelectionTelemetry {
         source: "top_k_population".to_string(),
         top_k_requested: counters.top_k_requested.max(1),
         candidates_total: counters.candidates_total,
@@ -5203,23 +5686,29 @@ fn build_candidate_selection_telemetry(
         candidates_rejected_tie_min_util: counters.candidates_rejected_tie_min_util,
         candidates_rejected_tie_corner_free: counters.candidates_rejected_tie_corner_free,
         candidates_rejected_equal: counters.candidates_rejected_equal,
-        winner_used_stock_count: winner.used_stock_count,
-        winner_waste_area_mm2: from_area_units(winner.total_waste_area_units),
-        winner_bbox_void_area_mm2: from_area_units(winner.total_bbox_void_area_units),
-        winner_bbox_area_mm2: from_area_units(winner.total_bbox_area_units),
-        winner_piece_perimeter_mm: from_linear_units_u128(winner.total_piece_perimeter_units),
-        winner_min_sheet_util_pct: winner.min_sheet_util_bps as f64 / 100.0,
-        winner_max_edge_gap_mm: winner.max_edge_gap_units as f64 / SCALE,
-        // Display stddev in % units; the stored metric is n*variance (bps^2),
-        // so stddev_pct = sqrt(metric / n) / 100.  We compute a safe integer
-        // approximation for the telemetry only — the tie-break itself uses the
-        // raw sum-squared-diff which is monotonically related to stddev.
-        winner_sheet_util_spread_pct: {
-            let n = winner.used_stock_count.max(1) as f64;
-            (winner.sheet_util_sum_sq_diff_bps2 as f64 / n).sqrt() / 100.0
-        },
-        winner_corner_free_area_mm2: from_area_units(winner.corner_free_area_units),
-    }
+        ..Default::default()
+    };
+    update_winner(&mut stats, winner);
+    stats
+}
+
+fn update_winner(stats: &mut CandidateSelectionTelemetry, winner: &Candidate) {
+    stats.winner_used_stock_count = winner.used_stock_count;
+    stats.winner_waste_area_mm2 = from_area_units(winner.total_waste_area_units);
+    stats.winner_bbox_void_area_mm2 = from_area_units(winner.total_bbox_void_area_units);
+    stats.winner_bbox_area_mm2 = from_area_units(winner.total_bbox_area_units);
+    stats.winner_piece_perimeter_mm = from_linear_units_u128(winner.total_piece_perimeter_units);
+    stats.winner_min_sheet_util_pct = winner.min_sheet_util_bps as f64 / 100.0;
+    stats.winner_max_edge_gap_mm = winner.max_edge_gap_units as f64 / SCALE;
+    // Display stddev in % units; the stored metric is n*variance (bps^2),
+    // so stddev_pct = sqrt(metric / n) / 100.  We compute a safe integer
+    // approximation for the telemetry only — the tie-break itself uses the
+    // raw sum-squared-diff which is monotonically related to stddev.
+    stats.winner_sheet_util_spread_pct = {
+        let n = winner.used_stock_count.max(1) as f64;
+        (winner.sheet_util_sum_sq_diff_bps2 as f64 / n).sqrt() / 100.0
+    };
+    stats.winner_corner_free_area_mm2 = from_area_units(winner.corner_free_area_units);
 }
 
 fn cut_piece_area(piece: &CutPiece) -> u128 {
@@ -5419,6 +5908,7 @@ fn calculate_solution_stats(solutions: &[Solution]) -> (u32, f64, f64) {
 
 #[derive(Debug, Clone, Copy)]
 struct GroupShiftOptions {
+    slicing: bool,
     enabled: bool,
     min_shift_mm: f64,
     max_passes: u32,
@@ -5450,6 +5940,7 @@ fn group_shift_options(params: &Params) -> Option<GroupShiftOptions> {
         return None;
     }
     Some(GroupShiftOptions {
+        slicing: params.layout_mode.unwrap_or(LayoutMode::Guillotine) == LayoutMode::Guillotine,
         enabled,
         min_shift_mm: group_shift.min_shift_mm.unwrap_or(5.0),
         max_passes: group_shift.max_passes.unwrap_or(4),
@@ -5501,6 +5992,18 @@ fn apply_group_shift_postprocess(
         let Some(best_move) = best_move else {
             break;
         };
+        if options.slicing {
+            let mut placed = solutions[best_move.solution_index].placements.clone();
+            shift_placements(
+                &mut placed,
+                &best_move.placement_indices,
+                best_move.direction,
+                best_move.shift_mm,
+            );
+            if !crate::packing::sliceable(&placed, gap_mm) {
+                break;
+            }
+        }
         apply_group_shift_move(solutions, &best_move);
         telemetry.moves_applied += 1;
         telemetry.parts_moved += best_move.placement_indices.len() as u32;
@@ -5937,6 +6440,16 @@ fn evaluate_group_shift_candidate(
     );
     let mut shifted = solution.placements.clone();
     shift_placements(&mut shifted, &selected, direction, shift_mm);
+    // Axis-aligned obstacle limits alone miss diagonal neighbours. Verify
+    // every changed pair before a move can affect this or a later pass.
+    if selected.iter().any(|&i| {
+        shifted
+            .iter()
+            .enumerate()
+            .any(|(j, b)| !selected_mask[j] && !crate::packing::separated(&shifted[i], b, gap_mm))
+    }) {
+        return None;
+    }
     let contact_gain_mm = normalize_group_shift_metric(
         placement_contact_score_for_selection(&shifted, gap_mm, &selected_mask, anchor_mask)
             - contact_before_mm,
@@ -6799,6 +7312,44 @@ mod tests {
     }
 
     #[test]
+    fn zero_kerf_rejects_nested_interiors_but_keeps_adjacent_parts() {
+        let overlaps = |other| {
+            let input = cut_optimizer_2d::Solution::from_components(
+                1.0,
+                vec![stock_from_rects(&[(0, 0, 100, 100), other])],
+                0,
+            );
+            solution_violates_kerf(&input, 0)
+        };
+        assert!(overlaps((99, 99, 10, 10)));
+        assert!(overlaps((0, 0, 100, 100)));
+        assert!(overlaps((20, 30, 20, 20)));
+        assert!(!overlaps((100, 0, 60, 80)));
+    }
+
+    #[test]
+    fn a_group_cannot_close_a_corridor_into_a_diagonal_neighbour() {
+        // The small movable part sees the left anchor only. Moving it as
+        // far as that anchor permits would leave just 5 mm below it.
+        let s = test_solution(vec![
+            test_placement("anchor", 0.0, 0.0, 80.0, 80.0),
+            test_placement("diagonal", 90.0, 55.0, 60.0, 80.0),
+            test_placement("loose", 200.0, 0.0, 40.0, 50.0),
+        ]);
+        assert!(crate::packing::valid_sheet(&s, 10.0, false));
+        assert!(evaluate_group_shift_candidate(
+            &s,
+            0,
+            10.0,
+            5.0,
+            ShiftDirection::Left,
+            vec![2],
+            None
+        )
+        .is_none());
+    }
+
+    #[test]
     fn solution_violates_kerf_flags_sub_kerf_adjacency() {
         // Side-by-side with y-overlap and only 3 units of x-clearance (< kerf).
         let kerf = 10usize;
@@ -7000,6 +7551,129 @@ mod tests {
         candidate
     }
 
+    #[tokio::test]
+    async fn ga_timeout_stops_the_worker_before_reusing_the_slot() {
+        let started = Arc::new(AtomicBool::new(false));
+        let running = Arc::clone(&started);
+        let work = ga_slice(30, move |stop| {
+            let since = Instant::now();
+            let order = std::sync::atomic::Ordering::Relaxed;
+            running.store(true, order);
+            while !stop.load(order) && since.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            running.store(false, order);
+            assert!(stop.load(order));
+        });
+        assert!(work.await.is_err());
+        assert!(!started.load(std::sync::atomic::Ordering::Relaxed));
+        let ok = ga_slice(2_000, |stop| {
+            !stop.load(std::sync::atomic::Ordering::Relaxed)
+        })
+        .await;
+        assert!(matches!(ok, Ok(Ok(true))));
+    }
+
+    #[test]
+    fn cancelling_a_queued_ga_does_not_run_the_work() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (occupied, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                occupied.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            ready.await.unwrap();
+            let called = Arc::new(AtomicBool::new(false));
+            let started = Arc::clone(&called);
+            let mut attempt = Box::pin(ga_slice(10_000, move |_| {
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+            }));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(attempt.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(attempt);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            // Drain the single-threaded blocking queue.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    }
+
+    #[tokio::test]
+    async fn dropping_the_request_signals_the_ga_worker() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (done, stopped) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(ga_slice(10_000, move |stop| {
+            let _ = started.send(());
+            let order = std::sync::atomic::Ordering::Relaxed;
+            let since = Instant::now();
+            while !stop.load(order) && since.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = done.send(stop.load(order));
+        }));
+        ready.await.unwrap();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(stopped.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn final_refinement_respects_profile_guards_and_refreshes_winner() {
+        let req: OptimizeRequest = serde_json::from_value(serde_json::json!({
+            "units":"mm",
+            "params":{"layout_mode":"nested","objective":"min_waste","kerf_mm":0,
+                "spacing_mm":0,"trim_mm":{"left":0,"right":0,"top":0,"bottom":0},
+                "profile_pool":{"enabled":true,"zone_penalties":[0.3]},
+                "engine":"heuristic","cut_quality":"fast","include_svg":false},
+            "stock":[{"id":"sheet","width_mm":300,"height_mm":200,"qty":1}],
+            "items":[{"id":"part","width_mm":100,"height_mm":200,"qty":1,
+                     "rotation":"forbid","pattern_direction":"none"}]
+        }))
+        .unwrap();
+        let mut r = optimize_profile_pool(&req, &AppConfig::from_env(), 453)
+            .await
+            .unwrap();
+        let original = r.solutions.clone();
+        let winner = r.summary.profile_pool.as_mut().unwrap();
+        winner.rescue_accept_min_max_corner_mm2 = Some(35000.0);
+        assert_eq!(winner.winner_max_corner_mm2, 40000.0);
+        // Same utilization, but only 30,000 mm² of contiguous offcut.
+        r.solutions[0].placements[0].x_mm = 50.0;
+        assert!(!profile_accepts_refinement(&mut r, &original, 0.0));
+        let winner = r.summary.profile_pool.as_ref().unwrap();
+        assert_eq!(winner.winner_max_corner_mm2, 40000.0);
+        r.solutions.clone_from(&original);
+        r.summary
+            .profile_pool
+            .as_mut()
+            .unwrap()
+            .winner_lead_util_pct = 80.0;
+        assert!(!profile_accepts_refinement(&mut r, &original, 0.0));
+        let winner = r.summary.profile_pool.as_mut().unwrap();
+        winner.winner_lead_util_pct = 30.0;
+        winner.winner_max_corner_mm2 = 35000.0;
+        winner.winner_visual_waste_regions = 4;
+        assert!(profile_accepts_refinement(&mut r, &original, 0.0));
+        let stats = r.summary.profile_pool.as_ref().unwrap();
+        assert_eq!(stats.winner_seed, 453);
+        assert_eq!(stats.winner_max_corner_mm2, 40000.0);
+        assert_eq!(stats.winner_lead_util_pct, response_lead_util_pct(&r));
+        assert_eq!(
+            stats.winner_visual_waste_regions,
+            response_waste_regions(&r, 0.0)
+        );
+    }
+
     #[test]
     fn profile_pool_tie_breaks_on_group_shift_residual_then_delta() {
         let cleaner = test_profile_pool_candidate(5, 94.0, 10_000.0, 40_000.0);
@@ -7086,6 +7760,7 @@ mod tests {
             &mut solutions,
             10.0,
             GroupShiftOptions {
+                slicing: false,
                 enabled: true,
                 min_shift_mm: 5.0,
                 max_passes: 4,
@@ -7120,6 +7795,7 @@ mod tests {
             &mut solutions,
             10.0,
             GroupShiftOptions {
+                slicing: false,
                 enabled: true,
                 min_shift_mm: 5.0,
                 max_passes: 1,
@@ -7152,6 +7828,7 @@ mod tests {
             &mut solutions,
             10.0,
             GroupShiftOptions {
+                slicing: false,
                 enabled: false,
                 min_shift_mm: 5.0,
                 max_passes: 4,
@@ -7180,6 +7857,7 @@ mod tests {
             &mut solutions,
             10.0,
             GroupShiftOptions {
+                slicing: false,
                 enabled: true,
                 min_shift_mm: 5.0,
                 max_passes: 4,
@@ -7315,6 +7993,136 @@ mod tests {
             params.insert(k.clone(), v.clone());
         }
         serde_json::from_value(base).expect("valid optimize request")
+    }
+
+    #[test]
+    fn lns_keeps_a_cuttable_plan_until_a_sheet_is_saved() {
+        let grid = [(0, 0, 6, 4), (0, 4, 6, 4), (6, 0, 4, 6), (6, 6, 4, 6)];
+        let pinwheel = [(0, 0, 6, 4), (6, 0, 4, 6), (4, 6, 6, 4), (0, 4, 4, 6)];
+        let candidate = |pieces: &[_]| {
+            build_candidate(cut_optimizer_2d::Solution::from_components(
+                0.0,
+                vec![stock_from_rects(pieces)],
+                0,
+            ))
+        };
+        assert!(LnsCutPlans::has_cuts(&candidate(&grid), 0));
+        assert!(!LnsCutPlans::has_cuts(&candidate(&pinwheel), 0));
+
+        let mut plans = LnsCutPlans::default();
+        plans.remember(candidate(&grid), 1, 0, 1, 4000);
+        plans.remember(candidate(&pinwheel), 1, 0, 2, 4000);
+        let selected = plans.choose(candidate(&pinwheel), 0);
+        assert!(LnsCutPlans::has_cuts(&selected, 0));
+
+        let compact = [(0, 0, 2, 2), (2, 0, 2, 2)];
+        let spread = [(0, 0, 2, 2), (8, 8, 2, 2)];
+        let mut plans = LnsCutPlans::default();
+        plans.remember(candidate(&compact), 1, 0, 1100, 4000);
+        assert_eq!(plans.choose(candidate(&spread), 0).total_bbox_area_units, 8);
+        let mut plans = LnsCutPlans::default();
+        let mut prior = candidate(&compact);
+        prior.solution.stock_pieces.push(stock_from_rects(&spread));
+        plans.remember(prior.clone(), 2, 0, 1100, 4000);
+        plans.remember(prior, 1, 0, 1110, 4000);
+        assert!(plans.cuttable.is_none() && plans.stable.is_none());
+    }
+
+    #[test]
+    fn peeled_windows_resolve_noncontiguous_global_ids() {
+        let mut req = resolve_test_request(serde_json::json!({"kerf_mm":0}));
+        req.stock = serde_json::from_value(
+            serde_json::json!([{"id":"s","width_mm":1000,"height_mm":1000}]),
+        )
+        .unwrap();
+        req.items = [(120, 100), (600, 800), (600, 800), (400, 900), (300, 150)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| crate::models::Item {
+                id: format!("p{i}"),
+                width_mm: w as f64,
+                height_mm: h as f64,
+                qty: 1,
+                rotation: crate::models::Rotation::Forbid,
+                pattern_direction: PatternDirection::None,
+            })
+            .collect();
+        let original = prepare_input(&req).unwrap();
+        let make = |i: usize| {
+            let item = &original.cut_pieces[i];
+            let mut s = stock_from_rects(&[(0, 0, item.width, item.length)]);
+            s.width = 1_000_000;
+            s.length = 1_000_000;
+            s.cut_pieces[0].external_id = Some(i);
+            s
+        };
+        for indices in [&[1, 2, 3, 4][..], &[4, 2, 1][..]] {
+            let local = original.subset(indices);
+            assert_eq!(local.local_index(0), None);
+            for (i, &id) in indices.iter().enumerate() {
+                assert_eq!(local.local_index(id), Some(i));
+            }
+            for mode in [LayoutMode::Guillotine, LayoutMode::Nested] {
+                let both =
+                    |a, b| try_repack_window(&[make(a), make(b)], &[0, 1], 1, &local, mode, 19, 0);
+                assert!(both(1, 2).is_none());
+                assert!(both(0, 4).is_none());
+                let result = both(2, 4).expect("a short piece fits below the large one");
+                let mut ids: Vec<_> = result[0]
+                    .cut_pieces
+                    .iter()
+                    .map(|p| (p.external_id.unwrap(), p.width, p.length))
+                    .collect();
+                ids.sort_unstable();
+                assert_eq!(ids, [(2, 600_000, 800_000), (4, 300_000, 150_000)]);
+            }
+        }
+    }
+
+    #[test]
+    fn only_equivalent_window_orders_can_share_failed_attempts() {
+        let mut prepared = prepare_input(&resolve_test_request(serde_json::json!({}))).unwrap();
+        let mut sheets = Vec::new();
+        for (i, (width, length)) in [(62_000, 63_000), (62_000, 63_000), (29_000, 47_000)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut s = stock_from_rects(&[(0, 0, width, length)]);
+            s.cut_pieces[0].external_id = Some(i);
+            sheets.push(s);
+            prepared.cut_pieces.push(CutPiece {
+                external_id: Some(i),
+                width,
+                length,
+                quantity: 1,
+                can_rotate: i < 2,
+                pattern_direction: CutPatternDirection::None,
+            });
+        }
+        assert!(order_independent_windows(&prepared.cut_pieces));
+        for mode in [LayoutMode::Guillotine, LayoutMode::Nested] {
+            for seed in 0..16 {
+                let pack = |window: &[usize]| {
+                    let mut results =
+                        try_repack_window(&sheets, window, 3, &prepared, mode, seed, 0).unwrap();
+                    for cut in results.iter_mut().flat_map(|s| &mut s.cut_pieces) {
+                        cut.external_id = None;
+                    }
+                    results
+                        .into_iter()
+                        .map(|s| s.cut_pieces)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(pack(&[0, 1, 2]), pack(&[2, 1, 0]));
+            }
+        }
+        // A tie on area does not imply a tie on geometry or rotation locks.
+        prepared.cut_pieces[1].can_rotate = false;
+        assert!(!order_independent_windows(&prepared.cut_pieces));
+        prepared.cut_pieces[1].can_rotate = true;
+        prepared.cut_pieces[1].width = 63_000;
+        prepared.cut_pieces[1].length = 62_000;
+        assert!(!order_independent_windows(&prepared.cut_pieces));
     }
 
     #[test]

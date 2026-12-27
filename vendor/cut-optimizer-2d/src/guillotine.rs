@@ -44,6 +44,31 @@ pub(crate) enum SplitHeuristic {
     LongerAxis,
 }
 
+impl SplitHeuristic {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::ShorterLeftoverAxis,
+        Self::LongerLeftoverAxis,
+        Self::MinimizeArea,
+        Self::MaximizeArea,
+        Self::ShorterAxis,
+        Self::LongerAxis,
+    ];
+
+    // The remaining L-shaped area can be split along either axis.
+    pub(crate) fn horizontal(self, free_rect: &Rect, rect: &Rect) -> bool {
+        let w = (free_rect.width - rect.width) as u64;
+        let h = (free_rect.length - rect.length) as u64;
+        match self {
+            Self::ShorterLeftoverAxis => w <= h,
+            Self::LongerLeftoverAxis => w > h,
+            Self::MinimizeArea => rect.width as u64 * h > w * rect.length as u64,
+            Self::MaximizeArea => rect.width as u64 * h <= w * rect.length as u64,
+            Self::ShorterAxis => free_rect.width <= free_rect.length,
+            Self::LongerAxis => free_rect.width > free_rect.length,
+        }
+    }
+}
+
 impl Distribution<SplitHeuristic> for Standard {
     fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> SplitHeuristic {
         match rng.gen_range(0..6) {
@@ -377,6 +402,50 @@ impl Bin for GuillotineBin {
         ]
     }
 
+    fn prefers_rotation(heuristic: &Self::Heuristic) -> bool {
+        matches!(heuristic.2, RotateCutPieceHeuristic::PreferRotated)
+    }
+
+    fn can_improve_fitness(&self, piece: &CutPieceWithId, best: f64) -> bool {
+        // The two cuts remove at most one full horizontal strip and one
+        // full vertical strip. Merging adjacent offcuts can only increase
+        // the denominator. Guard the integer sums and the f64 conversion.
+        let limit = self.width as f64
+            * self.length as f64
+            * (self.free_rects.len() + self.cut_pieces.len() + 3) as f64;
+        if limit >= (1u64 << 53) as f64 {
+            return true;
+        }
+        let used = self.used_area();
+        let free = self
+            .free_rects
+            .iter()
+            .map(|f| f.width as u64 * f.length as u64)
+            .sum::<u64>();
+        let strips =
+            (self.width as u64 + self.length as u64).saturating_mul(self.blade_width as u64);
+        let total = (used + free).saturating_sub(strips);
+        let updated = used + piece.width as u64 * piece.length as u64;
+        if total == 0 {
+            return true;
+        }
+        let util = updated as f64 / total as f64;
+        !(util.powf(2.0) <= best && ga_zone_penalty() >= 0.0 && ga_fill_penalty() >= 0.0)
+    }
+
+    fn can_fit(&self, piece: &CutPieceWithId) -> bool {
+        self.free_rects.iter().any(|space| {
+            !space
+                .fit_cut_piece(self.pattern_direction, piece, false)
+                .is_none()
+        })
+    }
+
+    fn placements(mut self) -> ResultStockPiece {
+        self.free_rects.clear();
+        self.into()
+    }
+
     fn insert_cut_piece_with_heuristic(
         &mut self,
         cut_piece: &CutPieceWithId,
@@ -533,24 +602,7 @@ impl GuillotineBin {
         rect: &Rect,
         method: SplitHeuristic,
     ) {
-        // Compute leftover dimensions.
-        let w = (free_rect.width - rect.width) as u64;
-        let h = (free_rect.length - rect.length) as u64;
-
-        // Placing `cut_piece` into `free_rect` results in an L-shaped free area, which must be split into
-        // two disjoint rectangles. This can be achieved with by splitting the L-shape using a single line.
-        // We have two choices: horizontal or vertical.
-
-        // Use the given heuristic to decide which choice to make.
-        let split_horizontal = match method {
-            SplitHeuristic::ShorterLeftoverAxis => (w <= h),
-            SplitHeuristic::LongerLeftoverAxis => (w > h),
-            SplitHeuristic::MinimizeArea => (rect.width as u64 * h > w * rect.length as u64),
-            SplitHeuristic::MaximizeArea => (rect.width as u64 * h <= w * rect.length as u64),
-            SplitHeuristic::ShorterAxis => (free_rect.width as u64 <= free_rect.length as u64),
-            SplitHeuristic::LongerAxis => (free_rect.width as u64 > free_rect.length as u64),
-        };
-
+        let split_horizontal = method.horizontal(free_rect, rect);
         let split_axis = if split_horizontal {
             SplitAxis::Horizontal
         } else {

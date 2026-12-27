@@ -13,10 +13,12 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
+mod admission;
 mod config;
 mod models;
 mod openapi;
 mod optimizer;
+mod packing;
 mod vacuum;
 mod validation;
 
@@ -225,7 +227,7 @@ async fn optimize_common(
             Ok(Err(_)) | Err(_) => None,
         }
     };
-    let _permit = match permit {
+    let permit = match permit {
         Some(permit) => permit,
         None => {
             return (
@@ -244,16 +246,18 @@ async fn optimize_common(
         }
     };
 
-    let result = match flavor {
-        OptimizeFlavor::Default => optimize_request(req, &state.config).await,
-        OptimizeFlavor::Beam => optimize_request_beam(req, &state.config).await,
-        OptimizeFlavor::Alns => optimize_request_alns(req, &state.config).await,
-    };
-
-    match result {
-        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-        Err(err) => err.into_response(),
-    }
+    admission::run(permit, async {
+        let result = match flavor {
+            OptimizeFlavor::Default => optimize_request(req, &state.config).await,
+            OptimizeFlavor::Beam => optimize_request_beam(req, &state.config).await,
+            OptimizeFlavor::Alns => optimize_request_alns(req, &state.config).await,
+        };
+        match result {
+            Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+            Err(err) => err.into_response(),
+        }
+    })
+    .await
 }
 
 fn json_rejection(rejection: JsonRejection) -> Response {

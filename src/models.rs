@@ -29,12 +29,9 @@ pub struct Params {
     /// Optional vacuum-table layout settings. Used only when
     /// `layout_mode = vacuum_table`; ignored by nested/guillotine modes.
     pub vacuum: Option<VacuumParams>,
-    /// Solver engine. `ga` (default) runs the genetic optimizer; `heuristic`
-    /// skips the GA entirely and returns the best multi-variant FFD
-    /// construction immediately. For large jobs the GA cannot converge within
-    /// any practical budget and falls back to this heuristic anyway, so
-    /// `heuristic` gives the same layout ~25-40x faster (e.g. 50 sheets in
-    /// ~130ms instead of ~3s). Optional, defaults to `ga`.
+    /// Optional solver engine. The default `ga` runs genetic search.
+    /// `heuristic` starts with multi-variant decreasing-size constructions.
+    /// Both can refine the final placements within a bounded search.
     pub engine: Option<Engine>,
     /// Service-level profile for restart budgeting in `/v1/optimize`. Optional, defaults to `balanced`.
     pub sla_profile: Option<SlaProfile>,
@@ -54,7 +51,7 @@ pub struct Params {
     pub alns: Option<AlnsParams>,
     /// Fault-aware retry strategy. Optional, defaults to `smart` for the
     /// main `/v1/optimize` endpoint.  When set to `disabled`, the service
-    /// returns the result of a single GA run with no recovery attempts.
+    /// runs one attempt. A smart retry preserves the requested cut mode.
     pub retry_strategy: Option<RetryStrategy>,
     /// Maximum number of attempts (including the initial one) when
     /// `retry_strategy = smart`.  Optional, defaults to 3.  Values below 1
@@ -86,23 +83,11 @@ pub struct Params {
     /// moves and explores randomized windows, so it can escape the greedy
     /// consolidation local optimum.
     pub lns: Option<LnsParams>,
-    /// V62: high-level cut-quality profile that expands into the low-level
-    /// `consolidate`/`lns` flag sets, so a caller sends one clear word instead
-    /// of tuning both post-processors by hand:
-    ///
-    /// - `fast`     — floor only (no consolidate, no lns); milliseconds.
-    /// - `balanced` — `consolidate` (FFD-only); ~tens of ms, ~-1% sheets.
-    /// - `max`      — `consolidate` + `lns` (`max_iters=4000`); ~2-3s, deepest.
-    ///   The LNS destroy window is mode-aware: `nested` uses a wider window (6)
-    ///   than `guillotine` (4), which it needs to reach the same sheet floor on
-    ///   large jobs (V70). An explicit `lns` object overrides this.
-    ///
-    /// Only meaningful with `engine=heuristic` (that is where the
-    /// post-processors run); ignored for `engine=ga`. Optional — when absent the
-    /// behaviour is exactly as before (no implicit consolidate/lns). An explicit
-    /// `consolidate`/`lns` object always OVERRIDES the profile, so a caller can
-    /// still hand-tune any tier. Distinct from `sla_profile`/`ga_profile`, which
-    /// control GA restart budgeting and are unaffected by this field.
+    /// Search effort for `engine=heuristic`. The default `fast` adds a
+    /// short placement search. `balanced` adds sheet consolidation and a
+    /// wider search. `max` adds LNS and deeper placement search. Explicit
+    /// `consolidate` and `lns` settings take precedence for those steps.
+    /// Ignored for GA. Independent of `sla_profile` and `ga_profile`.
     pub cut_quality: Option<CutQuality>,
 }
 
@@ -168,8 +153,8 @@ pub enum RetryStrategy {
     /// Single attempt, no retry.  Equivalent to the pre-V3 default.
     Disabled,
     /// Detect the failure mode of the first attempt and pick a recovery
-    /// strategy: another seed for stochastic failures, a layout-mode swap
-    /// for sheets-overflow or very-lumpy cases.  Picks the best of up to
+    /// strategy in the requested layout mode (seed, restarts or optional
+    /// rebalancing). Picks the best of up to
     /// `max_retry_attempts` runs.
     Smart,
 }
@@ -267,8 +252,8 @@ pub enum VacuumAlgorithm {
 pub enum Engine {
     /// Genetic optimizer with multi-start restarts (default).
     Ga,
-    /// FFD construction only (no GA): best of all heuristic variants, returned
-    /// immediately. Same floor quality as a timed-out GA, ~25-40x faster.
+    /// Decreasing-size constructions and bounded refinement, with
+    /// optional consolidation and LNS.
     Heuristic,
 }
 
@@ -294,7 +279,7 @@ pub enum GaProfile {
 #[derive(Debug, Deserialize, Serialize, ToSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CutQuality {
-    /// Floor only: no consolidation, no LNS.
+    /// Short placement search without implicit consolidation or LNS.
     Fast,
     /// Sheet consolidation (FFD-only).
     Balanced,
@@ -382,6 +367,55 @@ pub struct Item {
     pub qty: u32,
     pub rotation: Rotation,
     pub pattern_direction: PatternDirection,
+}
+
+impl OptimizeRequest {
+    /// Validated requests may repeat an item ID. Give each row its own
+    /// range within that ID, including any copies too large to be placed.
+    pub(crate) fn items_with_offsets(&self) -> impl Iterator<Item = (&Item, u32)> {
+        let mut next = std::collections::HashMap::<&str, u32>::new();
+        self.items.iter().map(move |item| {
+            let offset = next.entry(&item.id).or_default();
+            let start = *offset;
+            *offset += item.qty;
+            (item, start)
+        })
+    }
+
+    /// Inverse of items_with_offsets for a one-based public instance.
+    /// Window requests keep every row of each ID they contain.
+    pub(crate) fn instance_rows(&self) -> impl Fn(&str, u32) -> Option<usize> + '_ {
+        // Avoid allocating an index for short jobs. A long request can
+        // have thousands of oversized rows and just a few usable parts.
+        // Index the upper endpoint of each row, never every copy.
+        let index = (self.items.len() > 128).then(|| {
+            let mut rows: Vec<_> = self
+                .items_with_offsets()
+                .enumerate()
+                .map(|(i, (row, start))| (row.id.as_str(), start + row.qty, i))
+                .collect();
+            rows.sort_unstable();
+            rows
+        });
+        move |id: &str, instance: u32| {
+            let mut skip = instance.checked_sub(1)?;
+            if let Some(rows) = &index {
+                let i = rows.partition_point(|&(name, end, _)| (name, end) < (id, instance));
+                let &(name, _, j) = rows.get(i)?;
+                return (name == id).then_some(j);
+            }
+            self.items.iter().position(|row| {
+                if row.id != id {
+                    return false;
+                }
+                if skip < row.qty {
+                    return true;
+                }
+                skip -= row.qty;
+                false
+            })
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema, Clone, Copy, PartialEq, Eq)]
@@ -626,6 +660,8 @@ pub struct RetryTelemetry {
     /// Number of recovery attempts after the initial one (i.e. retries).
     pub retries: u32,
     /// Strategies used for each attempt beyond the first, in order.
+    /// `maxrects_cut_tree` proposes a new guillotine candidate that must
+    /// pass the through-cut check on every sheet before it can win.
     /// Empty when no retry was needed.
     pub strategies: Vec<String>,
     /// Description of the failure mode detected on the first attempt, if
@@ -709,9 +745,9 @@ pub struct AlnsOperatorTelemetry {
     pub improved_best: u32,
 }
 
-#[derive(Debug, Serialize, ToSchema, Clone)]
+#[derive(Debug, Serialize, ToSchema, Clone, Default)]
 pub struct CandidateSelectionTelemetry {
-    /// Selection source (currently top-K population scoring inside restart).
+    /// Selection source, including `placement_refinement` for a new final layout.
     pub source: String,
     /// Configured top-K candidate pool size.
     pub top_k_requested: u32,

@@ -32,6 +32,53 @@ impl Distribution<FreeRectChoiceHeuristic> for Standard {
     }
 }
 
+// A contact score only depends on the intervals on four opposing
+// edges. Keep this index out of small bins and all positive-kerf jobs.
+#[derive(Debug, Default)]
+struct Contacts(Option<Box<Edges>>);
+
+// Genetic offspring change membership. Prefer rebuilding from the
+// surviving pieces on first use to cloning four edges per piece.
+impl Clone for Contacts {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+type Intervals = SmallVec<[(usize, usize); 2]>;
+
+#[derive(Debug, Default)]
+struct Edges {
+    left: std::collections::HashMap<usize, Intervals>,
+    right: std::collections::HashMap<usize, Intervals>,
+    top: std::collections::HashMap<usize, Intervals>,
+    bottom: std::collections::HashMap<usize, Intervals>,
+}
+
+impl Edges {
+    fn add(&mut self, r: Rect) {
+        let span = (r.y, r.y + r.length);
+        self.left.entry(r.x).or_default().push(span);
+        self.right.entry(r.x + r.width).or_default().push(span);
+        let span = (r.x, r.x + r.width);
+        self.top.entry(r.y).or_default().push(span);
+        self.bottom.entry(r.y + r.length).or_default().push(span);
+    }
+
+    fn score(&self, x: usize, y: usize, right: usize, bottom: usize) -> usize {
+        let overlap = |row: Option<&Intervals>, start, end| -> usize {
+            row.into_iter()
+                .flatten()
+                .map(|&(a, b)| common_interval_length(a, b, start, end))
+                .sum()
+        };
+        overlap(self.right.get(&x), y, bottom)
+            + overlap(self.left.get(&right), y, bottom)
+            + overlap(self.bottom.get(&y), x, right)
+            + overlap(self.top.get(&bottom), x, right)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MaxRectsBin {
     width: usize,
@@ -41,6 +88,7 @@ pub(crate) struct MaxRectsBin {
     cut_pieces: SmallVec<[UsedCutPiece; 8]>,
     free_rects: SmallVec<[Rect; 8]>,
     price: usize,
+    contacts: Contacts,
 }
 
 impl Bin for MaxRectsBin {
@@ -69,6 +117,7 @@ impl Bin for MaxRectsBin {
             free_rects,
             blade_width,
             pattern_direction,
+            contacts: Contacts::default(),
             cut_pieces: Default::default(),
             price,
         }
@@ -144,6 +193,7 @@ impl Bin for MaxRectsBin {
         for cut_piece_to_remove in cut_pieces {
             for i in (0..self.cut_pieces.len()).rev() {
                 if &self.cut_pieces[i] == cut_piece_to_remove.borrow() {
+                    self.contacts.0 = None;
                     let removed_piece = self.cut_pieces.remove(i);
                     self.free_rects.push(removed_piece.rect);
                 }
@@ -201,6 +251,54 @@ impl Bin for MaxRectsBin {
         ]
     }
 
+    fn prefers_rotation(heuristic: &Self::Heuristic) -> bool {
+        matches!(heuristic.1, RotateCutPieceHeuristic::PreferRotated)
+    }
+
+    fn can_improve_fitness(&self, piece: &CutPieceWithId, best: f64) -> bool {
+        // With nonnegative penalties, fitness cannot exceed squared
+        // utilization. Give every edge its full half-blade allowance.
+        // This overestimates the credit near a stock boundary.
+        let gap = self.blade_width as f64;
+        let capacity = self.width as f64 * self.length as f64;
+        let padded = |w: usize, h: usize| (w as f64 + gap) * (h as f64 + gap);
+        let occupied = self
+            .cut_pieces
+            .iter()
+            .fold(0., |sum, p| sum + padded(p.rect.width, p.rect.length));
+        // The clipped half-blade allowances below can yield quarters
+        // of a square unit. Only prune within exact f64 quarter units,
+        // including the candidate. Otherwise evaluate the full insertion.
+        let upper_area = occupied + padded(piece.width, piece.length);
+        if capacity >= (1u64 << 53) as f64 || upper_area >= (1u64 << 51) as f64 {
+            return true;
+        }
+        let util = upper_area / capacity;
+        if util.powf(2.0) > best {
+            return true;
+        }
+        // Keep full evaluation outside exact half-integer dimensions
+        // and if the sum of free areas might overflow. Each old space
+        // can produce at most four fragments on the next insertion.
+        !(capacity * (self.free_rects.len() as f64) < (u64::MAX / 5) as f64
+            && self.width.max(self.length).max(self.blade_width) as u64 <= (1 << 50)
+            && ga_zone_penalty() >= 0.0
+            && ga_fill_penalty() >= 0.0)
+    }
+
+    fn can_fit(&self, piece: &CutPieceWithId) -> bool {
+        self.free_rects.iter().any(|space| {
+            !space
+                .fit_cut_piece(self.pattern_direction, piece, false)
+                .is_none()
+        })
+    }
+
+    fn placements(mut self) -> ResultStockPiece {
+        self.free_rects.clear();
+        self.into()
+    }
+
     fn insert_cut_piece_with_heuristic(
         &mut self,
         cut_piece: &CutPieceWithId,
@@ -238,14 +336,26 @@ impl MaxRectsBin {
     ) -> bool {
         let prefer_rotated = rotate_preference == RotateCutPieceHeuristic::PreferRotated;
 
+        if matches!(rect_choice, FreeRectChoiceHeuristic::ContactPointRule)
+            && self.blade_width == 0
+            && self.cut_pieces.len() >= 80
+            && self.free_rects.len() >= 16
+            && self.contacts.0.is_none()
+        {
+            let mut index = Box::<Edges>::default();
+            for c in &self.cut_pieces {
+                index.add(c.rect);
+            }
+            self.contacts.0 = Some(index);
+        }
         if let Some((best_rect, is_rotated)) =
             self.find_placement_for_cut_piece(cut_piece, rect_choice, prefer_rotated)
         {
-            for i in (0..self.free_rects.len()).rev() {
-                self.split_free_rect(i, &best_rect);
+            let padded = self.with_clearance(best_rect);
+            self.carve(padded);
+            if let Some(index) = &mut self.contacts.0 {
+                index.add(best_rect);
             }
-
-            self.prune_free_rects();
 
             let pattern_direction = if is_rotated {
                 cut_piece.pattern_direction.rotated()
@@ -583,6 +693,15 @@ impl MaxRectsBin {
             score += width;
         }
 
+        // A positive blade separates all free spaces from placed
+        // pieces. Only contact with the stock boundary can score.
+        if self.blade_width > 0 {
+            return score;
+        }
+
+        if let Some(index) = &self.contacts.0 {
+            return score + index.score(x, y, x + width, y + length);
+        }
         for cut_piece in &self.cut_pieces {
             let rect = &cut_piece.rect;
             if rect.x == x + width || rect.x + rect.width == x {
@@ -597,45 +716,34 @@ impl MaxRectsBin {
         score
     }
 
-    fn split_free_rect(&mut self, free_rect_index: usize, rect: &Rect) {
+    // The clearance of a new piece is identical for every free
+    // rectangle it intersects. Clip it at the stock edges once.
+    fn with_clearance(&self, rect: Rect) -> Rect {
+        let x = rect.x.saturating_sub(self.blade_width);
+        let y = rect.y.saturating_sub(self.blade_width);
+        let right = (rect.x + rect.width)
+            .saturating_add(self.blade_width)
+            .min(self.width);
+        let bottom = (rect.y + rect.length)
+            .saturating_add(self.blade_width)
+            .min(self.length);
+        Rect {
+            x,
+            y,
+            width: right - x,
+            length: bottom - y,
+        }
+    }
+
+    fn split_free_rect(&mut self, free_rect_index: usize, rect: Rect) -> bool {
         let free_rect = self.free_rects[free_rect_index];
-
-        // Account for blade width.
-        let rect = {
-            let x = if rect.x >= self.blade_width {
-                rect.x - self.blade_width
-            } else {
-                0
-            };
-            let y = if rect.y >= self.blade_width {
-                rect.y - self.blade_width
-            } else {
-                0
-            };
-            let mut width = rect.width + rect.x - x + self.blade_width;
-            if x + width > self.width {
-                width -= x + width - self.width;
-            }
-            let mut length = rect.length + rect.y - y + self.blade_width;
-            if y + length > self.length {
-                length -= y + length - self.length;
-            }
-
-            Rect {
-                x,
-                y,
-                width,
-                length,
-            }
-        };
-
         // Check if rects intersect
         if rect.x >= free_rect.x + free_rect.width
             || rect.x + rect.width <= free_rect.x
             || rect.y >= free_rect.y + free_rect.length
             || rect.y + rect.length <= free_rect.y
         {
-            return;
+            return false;
         }
 
         if rect.x < free_rect.x + free_rect.width && rect.x + rect.width > free_rect.x {
@@ -674,18 +782,81 @@ impl MaxRectsBin {
 
         // Remove original free rect that was split.
         self.free_rects.swap_remove(free_rect_index);
+        true
+    }
+
+    fn carve(&mut self, padded: Rect) {
+        let n = self.free_rects.len();
+        if n < 10 {
+            let mut first_change = n;
+            for i in (0..n).rev() {
+                if self.split_free_rect(i, padded) {
+                    first_change = i;
+                }
+            }
+            self.prune_free_rects(first_change);
+            return;
+        }
+
+        // swap_remove replaces the split slot and may shorten the
+        // original list. Later splits can append into any vacated slot.
+        let mut tail = n;
+        let mut changed = SmallVec::<[usize; 8]>::new();
+        for i in (0..n).rev() {
+            if self.split_free_rect(i, padded) {
+                tail = tail.min(self.free_rects.len());
+                changed.push(i);
+            }
+        }
+
+        // Only the split slots and the tail may hold new rectangles.
+        // Preserve the reverse scan and swap order (including ties).
+        // A fragment cannot contain an unchanged space: its parent
+        // would have contained that space before the cut.
+        let mut slots = changed.as_slice();
+        while matches!(slots.first(), Some(&i) if i >= tail) {
+            slots = &slots[1..];
+        }
+        let mut seen = 0;
+        for i in (0..self.free_rects.len()).rev() {
+            let new_slot = slots.get(seen) == Some(&i);
+            if i >= tail || new_slot {
+                seen += new_slot as usize;
+                self.prune_against(i, i + 1);
+            } else {
+                let space = self.free_rects[i];
+                for j in (tail..self.free_rects.len()).rev() {
+                    if space.contains(&self.free_rects[j]) {
+                        self.free_rects.swap_remove(j);
+                    }
+                }
+                for &j in &slots[..seen] {
+                    if j < self.free_rects.len() && space.contains(&self.free_rects[j]) {
+                        self.free_rects.swap_remove(j);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn prune_against(&mut self, i: usize, first: usize) {
+        for j in (first..self.free_rects.len()).rev() {
+            if self.free_rects[j].contains(&self.free_rects[i]) {
+                self.free_rects.swap_remove(i);
+            } else if self.free_rects[i].contains(&self.free_rects[j]) {
+                self.free_rects.swap_remove(j);
+            }
+        }
     }
 
     // Remove free rects that are contained by other free rects.
-    fn prune_free_rects(&mut self) {
+    fn prune_free_rects(&mut self, first_change: usize) {
+        // The prefix before the first split has not moved. Its spaces
+        // were already maximal, so no pair in that prefix can contain
+        // one another. Keep the old scan and swap order everywhere else.
         for i in (0..self.free_rects.len()).rev() {
-            for j in (i + 1..self.free_rects.len()).rev() {
-                if self.free_rects[j].contains(&self.free_rects[i]) {
-                    self.free_rects.swap_remove(i);
-                } else if self.free_rects[i].contains(&self.free_rects[j]) {
-                    self.free_rects.swap_remove(j);
-                }
-            }
+            self.prune_against(i, (i + 1).max(first_change));
         }
     }
 
@@ -706,10 +877,10 @@ impl MaxRectsBin {
                     > self.free_rects[j].width as u64 * self.free_rects[j].length as u64
                 {
                     let rect = self.free_rects[i];
-                    self.split_free_rect(j, &rect);
+                    self.split_free_rect(j, self.with_clearance(rect));
                 } else {
                     let rect = self.free_rects[j];
-                    self.split_free_rect(i, &rect);
+                    self.split_free_rect(i, self.with_clearance(rect));
                 }
             }
         }
@@ -742,6 +913,127 @@ fn common_interval_length(start1: usize, end1: usize, start2: usize, end2: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitness_pruning_requires_exact_quarter_areas() {
+        let piece = CutPieceWithId {
+            id: 0,
+            external_id: None,
+            width: 49_000_000,
+            length: 49_000_000,
+            can_rotate: false,
+            pattern_direction: PatternDirection::None,
+        };
+        for side in [50_000_000, 100_000_000] {
+            let bin = MaxRectsBin::new(side, side, 1, PatternDirection::None, 0);
+            assert!(bin.can_improve_fitness(&piece, 1.0));
+        }
+    }
+
+    #[test]
+    fn pruning_changed_spaces_matches_a_full_scan_including_order() {
+        let edges = |r: &Rect| (r.x, r.y, r.width, r.length);
+        for gap in [0, 1, 7] {
+            for heuristic in MaxRectsBin::possible_heuristics() {
+                let mut bin = MaxRectsBin::new(280, 475, gap, PatternDirection::None, 0);
+                for i in 0..96 {
+                    let piece = CutPieceWithId {
+                        id: i,
+                        external_id: None,
+                        width: 7 + 37 * i % 80,
+                        length: 10 + 43 * i % 110,
+                        can_rotate: i % 3 != 0,
+                        pattern_direction: PatternDirection::None,
+                    };
+                    // Check the wall-only score against a scan of all
+                    // touching intervals, including bins after removal.
+                    let mut reference = bin.clone();
+                    reference.blade_width = 0;
+                    for space in &bin.free_rects {
+                        let score = |b: &MaxRectsBin| {
+                            b.contact_point_score(space.x, space.y, space.width, space.length)
+                        };
+                        assert_eq!(score(&bin), score(&reference));
+                    }
+                    let mut full = bin.clone();
+                    if !bin.insert_cut_piece_with_heuristic(&piece, &heuristic) {
+                        continue;
+                    }
+                    let padded = full.with_clearance(bin.cut_pieces.last().unwrap().rect);
+                    for j in (0..full.free_rects.len()).rev() {
+                        full.split_free_rect(j, padded);
+                    }
+                    full.prune_free_rects(0);
+                    assert!(bin
+                        .free_rects
+                        .iter()
+                        .map(edges)
+                        .eq(full.free_rects.iter().map(edges)));
+                    if i % 7 == 3 {
+                        let drop = bin.cut_pieces[0].clone();
+                        bin.remove_cut_pieces(std::iter::once(drop));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_pruning_keeps_the_same_order_on_fragmented_boards() {
+        let edges = |r: &Rect| (r.x, r.y, r.width, r.length);
+        for gap in [0, 3, 10] {
+            for heuristic in MaxRectsBin::possible_heuristics() {
+                let mut bin = MaxRectsBin::new(2200, 2410, gap, PatternDirection::None, 0);
+                let mut high = 0;
+                let mut indexed = false;
+                for i in 0..500 {
+                    let piece = CutPieceWithId {
+                        id: i,
+                        external_id: None,
+                        width: 15 + (71 * i + 17) % 161,
+                        length: 10 + (43 * i + i / 3) % 192,
+                        can_rotate: i % 4 != 0,
+                        pattern_direction: PatternDirection::None,
+                    };
+                    let mut full = bin.clone();
+                    if !bin.insert_cut_piece_with_heuristic(&piece, &heuristic) {
+                        continue;
+                    }
+                    let padded = full.with_clearance(bin.cut_pieces.last().unwrap().rect);
+                    for j in (0..full.free_rects.len()).rev() {
+                        full.split_free_rect(j, padded);
+                    }
+                    full.prune_free_rects(0);
+                    high = high.max(bin.free_rects.len());
+                    if bin.contacts.0.is_some() {
+                        indexed = true;
+                        let reference = bin.clone();
+                        assert!(reference.contacts.0.is_none());
+                        for fr in bin.free_rects.iter().step_by(19) {
+                            let score = |b: &MaxRectsBin| {
+                                b.contact_point_score(fr.x, fr.y, fr.width, fr.length)
+                            };
+                            assert_eq!(score(&bin), score(&reference));
+                        }
+                    }
+                    assert!(bin
+                        .free_rects
+                        .iter()
+                        .map(edges)
+                        .eq(full.free_rects.iter().map(edges)));
+                    if i % 9 == 4 {
+                        let drop = bin.cut_pieces[i % bin.cut_pieces.len()].clone();
+                        bin.remove_cut_pieces(std::iter::once(drop));
+                    }
+                }
+                assert!(high > 100);
+                assert_eq!(
+                    indexed,
+                    gap == 0 && matches!(heuristic.0, FreeRectChoiceHeuristic::ContactPointRule)
+                );
+            }
+        }
+    }
 
     #[test]
     fn remove_cut_pieces() {
@@ -822,6 +1114,7 @@ mod tests {
             length: 96,
             blade_width: 1,
             pattern_direction: PatternDirection::None,
+            contacts: Contacts::default(),
             cut_pieces: Default::default(),
             free_rects: Default::default(),
             price: 0,
@@ -845,6 +1138,7 @@ mod tests {
             length: 96,
             blade_width: 1,
             pattern_direction: PatternDirection::None,
+            contacts: Contacts::default(),
             cut_pieces: Default::default(),
             free_rects: Default::default(),
             price: 0,
