@@ -81,6 +81,19 @@ docker run --rm -p 8088:8088 freecut-mvp
   [`RU`](docs/research/cutting-optimization-research-log.ru.md) /
   [`EN`](docs/research/cutting-optimization-research-log.en.md)
 
+### Engine version
+
+`GET /version` and `GET /openapi.json` report the version embedded in the
+running binary. In `0.2.0+20261228.1`, `0.2.0` identifies the engine release
+and `20261228.1` identifies the source build (UTC date and daily sequence).
+Version 0.2.0 includes the updated nested, guillotine and vacuum-table searches.
+Several older builds reported only `0.1.0`.
+
+For each release, update the package version in `Cargo.toml`, the matching
+entry in `Cargo.lock`, the OpenAPI snapshot and the example in
+`docs/API_SPEC.md`. Assign a new build identifier when releasing another build
+of the same engine version. Verify the full version on the running service.
+
 ## Main Endpoints
 - `POST /v1/optimize` - standard optimizer (with optional portfolio mode).
 - `POST /v1/optimize/beam` - beam-search orchestration endpoint.

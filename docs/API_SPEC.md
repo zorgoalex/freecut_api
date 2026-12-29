@@ -40,14 +40,16 @@ ok
 
 ### GET /version
 
-Service version.
+The running binary reports its full Cargo package version, including any
+SemVer build metadata. This identifies the engine available for new requests.
+It does not identify which version produced a previously saved layout.
 
 Response `200 application/json`:
 
 ```json
 {
   "service": "freecut",
-  "version": "0.1.0"
+  "version": "0.2.0+20261228.1"
 }
 ```
 

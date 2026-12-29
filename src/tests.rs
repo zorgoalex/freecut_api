@@ -3112,6 +3112,22 @@ async fn invalid_json_returns_400() {
 }
 
 #[tokio::test]
+async fn version_matches_package_and_openapi() {
+    let app = app_for_test();
+    let expected = env!("CARGO_PKG_VERSION");
+    let (status, version) = get_json(&app, "/version").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(version["service"], "freecut");
+    assert_eq!(version["version"], expected);
+
+    let (status, schema) = get_json(&app, "/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(schema["info"]["version"], expected);
+    let snapshot: Value = serde_json::from_str(include_str!("../openapi.json")).unwrap();
+    assert_eq!(snapshot["info"]["version"], expected);
+}
+
+#[tokio::test]
 async fn openapi_available() {
     let app = app_for_test();
     let (status, json) = get_json(&app, "/openapi.json").await;
