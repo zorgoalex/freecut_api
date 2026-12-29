@@ -40,14 +40,16 @@ ok
 
 ### GET /version
 
-Service version.
+The running binary reports its full Cargo package version, including any
+SemVer build metadata. This identifies the engine available for new requests.
+It does not identify which version produced a previously saved layout.
 
 Response `200 application/json`:
 
 ```json
 {
   "service": "freecut",
-  "version": "0.1.0"
+  "version": "0.2.0+20261228.1"
 }
 ```
 
@@ -172,17 +174,17 @@ effective_gap_mm = kerf_mm + spacing_mm
 
 | Field | Type | Default | Valid values | Description |
 |---|---:|---:|---|---|
-| `time_limit_ms` | integer | `DEFAULT_TIME_LIMIT_MS`, default env value `2000` | `>= 100` | Total optimization budget. |
+| `time_limit_ms` | integer | `DEFAULT_TIME_LIMIT_MS`, default env value `2000` | `>= 100` | Search budget. Post-processing and response generation take additional time. |
 | `restarts` | integer | `DEFAULT_RESTARTS`, default env value `10` | `>= 1` | Requested multi-start restarts. The service may reduce effective restarts based on budget. |
 | `seed` | integer | generated from current time | `u64` | Deterministic seed for reproducible layouts. |
 | `layout_mode` | string | `"guillotine"` | `"guillotine"`, `"nested"`, `"vacuum_table"` | Layout/cutting mode. |
 | `vacuum` | object | omitted | see below | Vacuum-table profile settings; used only with `layout_mode: "vacuum_table"`. |
-| `engine` | string | `"ga"` | `"ga"`, `"heuristic"` | Solver engine. `heuristic` skips the GA and returns the best multi-variant FFD construction immediately (~25-40x faster on large jobs, same floor quality as a timed-out GA). |
-| `cut_quality` | string | omitted | `"fast"`, `"balanced"`, `"max"` | High-level post-process tier for `engine: "heuristic"`; expands into `consolidate`/`lns` flag sets. Ignored for `engine: "ga"`. |
+| `engine` | string | `"ga"` | `"ga"`, `"heuristic"` | Solver engine. Both engines can refine the winning placements. |
+| `cut_quality` | string | omitted | `"fast"`, `"balanced"`, `"max"` | Placement effort and consolidation/LNS defaults for the heuristic engine. Ignored for `engine: "ga"`. |
 | `sla_profile` | string | `"balanced"` | `"fast"`, `"balanced"`, `"quality"` | Restart-budget profile for `/v1/optimize`. |
 | `ga_profile` | string | `"balanced"` | `"fast"`, `"balanced"`, `"quality"` | GA internal profile. |
 | `include_svg` | boolean | `true` | `true`, `false` | Include `artifacts.svg` in the response. |
-| `retry_strategy` | string | `"smart"` | `"disabled"`, `"smart"` | Fault-aware retry behavior. |
+| `retry_strategy` | string | `"smart"` | `"disabled"`, `"smart"` | Fault-aware retries retain the original layout mode, including the default guillotine mode. |
 | `max_retry_attempts` | integer | `3` | `>= 1`; values below 1 are clamped to 1 | Total attempts including the first attempt when retry is smart. |
 | `ga_override` | object | omitted | see below | Advanced GA tuning. |
 | `profile_pool` | object | omitted | see below | Multi-profile zone/remnant-aware selection. |
@@ -281,6 +283,12 @@ Both usable dimensions must be `> 0`.
 
 Total item instances default limit is `MAX_INSTANCES=5000`.
 
+Instance numbers start at 1 for each item ID. If an ID occurs in multiple
+rows, its numbering continues in input order across those rows, including
+oversized and unplaced copies. Each copy keeps the dimensions and rotation
+rules of its own row. The pair `(item_id, instance)` identifies one copy
+across placements and unplaced items.
+
 Oversized parts are not rejected at request-validation level. They may be returned in `unplaced_items`.
 
 ## Enums
@@ -313,6 +321,7 @@ Used only when `params.layout_mode = "vacuum_table"`.
 | Field | Type | Default | Valid values | Description |
 |---|---:|---:|---|---|
 | `direction` | string | `"optimal"` | `"optimal"`, `"width"`, `"height"` | Row direction for the vacuum table. `optimal` uses the dedicated width-first planner: it treats the shorter original stock axis (before trim) as the physical table width, fills that axis first, and only then consumes table/film length. Explicit `width` and `height` keep the legacy directional planners on their raw API axes. |
+| `algorithm` | string | `"standard"` | `"standard"`, `"min_film"` | Plan selection. `standard` compares the shelf and nested plans by placed parts, table loads and feed. `min_film` keeps the standard pick as the incumbent and also runs a multi-order bottom-left search; a plan replaces the incumbent only when it places more parts, uses fewer loads, or with equal loads passes fewer film marks (800 and 1800 mm from the start of the long stock side, trim included) or occupies less total length along that side. The deterministic bottom-left step skips duplicate orderings, is disabled above 256 parts, and is capped at 4,000 orders and 40,000,000 clearance checks. |
 
 Vacuum-table mode requires exactly one `stock` entry. `stock.qty` limits how many table loads may be emitted; omitted or `0` means unlimited table loads. `kerf_mm + spacing_mm` is treated as the minimum clearance between neighboring parts. Remaining slack is pushed to the right/bottom side instead of being distributed as internal corridors.
 
@@ -354,31 +363,325 @@ Example vacuum-table request:
 Values:
 
 - `"ga"` (default): genetic optimizer with multi-start restarts.
-- `"heuristic"`: FFD construction only, no GA. Returns the best of all
-  heuristic variants immediately. For large jobs the GA cannot converge within
-  any practical budget and rides the same construction floor anyway, so
-  `heuristic` gives an equivalent layout ~25-40x faster (e.g. 50 sheets in
-  ~130 ms instead of ~3 s). Combine with `cut_quality` to spend the saved time
-  on post-processing.
+- `"heuristic"` starts with first-fit and best-fit constructions ordered by
+  decreasing part area. It skips genetic restarts.
 
 ### cut_quality
 
-High-level post-process tier for `engine: "heuristic"`. Expands into the
-low-level `consolidate`/`lns` flag sets so a caller sends one word instead of
-tuning both post-processors by hand. Ignored for `engine: "ga"`. An explicit
-`consolidate` or `lns` object always overrides the tier.
+For the heuristic engine this sets the final search effort and the defaults
+for sheet consolidation and large neighborhood search (LNS). Explicit
+`consolidate` and `lns` objects override those individual steps. The GA uses
+its own restart profiles and the deep final search.
 
-Values:
+- `"fast"` (default) tries a small set of placements.
+- `"balanced"` also consolidates under-filled sheets and explores more orders.
+- `"max"` adds LNS (up to 4,000 iterations by default) and a deeper search.
+  The default LNS window has up to six sheets in `nested` and four in
+  `guillotine`. Without per-window GA, the solver can skip equivalent
+  repacks while the current layout is unchanged.
 
-- `"fast"`: construction floor only — no consolidation, no LNS; milliseconds.
-- `"balanced"`: sheet consolidation (FFD-only repack); ~tens of ms, typically
-  about -1% sheets.
-- `"max"`: consolidation plus anytime LNS (`max_iters=4000`); ~2-3 s, deepest
-  search. The LNS destroy window is mode-aware: `nested` uses a wider window
-  (6) than `guillotine` (4).
+### Final layout selection
 
-Distinct from `sla_profile`/`ga_profile`, which control GA restart budgeting
-and do not affect the heuristic path.
+The standard, beam and ALNS endpoints refine the selected result after
+retries and profile selection. Successful dense-first partitions stay frozen.
+For ordinary sheets a search window covers up to 512 instances on a
+single stock size. For larger orders or mixed stock dimensions, the solver
+works on at most 12 disjoint windows of whole sheets, each with a single
+stock ID. A sheet with more than 512 parts normally stays intact. If such a
+sheet lacks a guillotine cut tree, a separate bounded construction can
+retry up to 4,096 parts at once without changing stock or adding sheets.
+It skips the full search and the geometric scoring stages. The vacuum pass
+handles up to 256 instances. Each window requires sheet dimensions,
+margins and clearances on the 0.001 mm grid. Padded sheet spans can be
+up to 100 m. Ordinary parts use the same rounding to 0.001 mm as the
+initial sheet solver. Vacuum parts must already be on the grid.
+An ineligible window keeps its original layout.
+The instance limits count participating parts, including pending copies
+when attempting a recovery. Oversized rows do not consume search slots.
+
+On orders with different sheet dimensions, up to 8 stock entries and
+up to 96 non-oversized copies, a final pass can also reassign whole
+layouts to compatible stock IDs within their quantities. It considers
+the current layouts and at most one complete construction per distinct
+size. For each grouping it matches the sheets to the least total usable
+area, checking trim, clearance and the requested cut mode. An active
+profile pool keeps its own selection rules and skips this pass.
+The volume of material and the number of sheets can favor different
+assignments. With the same parts, `min_waste` prefers less waste, then
+fewer sheets. `min_sheets` puts sheet count first. A smart retry also
+respects this ordering before comparing utilization. In small mixed
+orders the first attempt can be refined alongside the retry winner
+because reassignment may reverse the ranking.
+
+Recovering pending copies must stay within the existing sheet count
+and stock quantities. Waste is measured after deducting the area of
+the parts actually placed in each alternative. For example, a larger
+sheet holding both parts exactly can replace one smaller sheet holding
+only one part. When a complete assignment is unavailable, the solver
+can also fill gaps with individual pending copies without moving the
+other parts on those sheets.
+
+The search has separate operation limits. A request can take longer than
+`time_limit_ms` or the portfolio deadline. The new trials use a fixed
+order. Timed GA and LNS stages can still stop at different iterations.
+
+On a GA slice timeout, the service signals the active worker and
+discards its unfinished population. It waits for the worker to stop
+before reusing the search slot. Finishing an individual layout and
+releasing the population can take time beyond the slice itself.
+The best complete layout from earlier stages remains available.
+
+For long orders the solver builds dense single-sheet patterns. Repeated
+patterns consume distinct copies of each item. A short search on a large
+order tries up to three rounds of weight correction. A deeper search and
+cut-tree repair can use up to eight rounds. For small jobs the solver
+can keep several alternative contours or compare several ways of splitting
+a sequence of parts into cuttable blocks. When the padded parts fill one
+to four sheets exactly, the search can also try filling the tightest
+open span first. This trial handles 4 to 128 instances and has its own
+operation limit. It verifies the cut sequence on each completed
+guillotine sheet.
+
+On jobs with 6 to 64 parts and a target of at most 12 sheets, a final
+set of bounded trials varies the priority of narrow pieces. It uses
+diagonal length, the harmonic mean of the sides and changes to the area
+ranking. These rules only affect the order of placement. They do not
+change the clearance, stock size, trim or orientation constraints.
+
+On tightly packed orders with 6 to 32 pieces, a bounded subset-sum
+calculation checks whether the padded dimensions can fit on fewer
+sheets. It considers the legal orientations of every piece. Ruling out
+a smaller padded layout still allows cut tree repair, offcut improvement
+and diagonal clearance where applicable.
+
+For 10 to 32 pieces covering 80% to 100% of one padded sheet, the
+solver can build a cut tree from groups
+of parts. One trial favors nearly matching edges. Another counts the
+extra waste introduced by the next joint and favors blocks that have
+few good alternatives. Two more trials on an unfinished single sheet
+with positive slack favor narrow groups or measure only the extra
+empty area inside each proposed joint. A group can still turn if its
+members permit it.
+On a crowded sheet, a block may force several other blocks to fit
+entirely above or below it. The solver checks the combined minimum
+area of those blocks against the available strips. It also checks
+the strips to either side before trying to join the remaining trees.
+
+On higher quality tiers, the solver can also try a quantity table of
+up to 2,048 states. Each tree fits the entire requested subset.
+This additional search runs early only when it can reduce the number
+of sheets or complete a partial packing and the target is very full.
+Otherwise it runs if the earlier methods leave the target unresolved.
+
+When reducing a free layout to one sheet, the solver can also place
+four blocks around a fifth. Each block can in turn contain several
+pieces. Even a square block keeps the orientation restrictions of its
+contents. This search considers 5 to 38 pieces at 90% or higher padded
+utilization and up to 96 for a perfect fill. It is available for
+`nested` and, after cheaper trials, for vacuum loads. It is disabled
+for saw layouts because the five groups can block every full cut.
+
+When targeting two sheets, the solver can first combine parts into
+cuttable blocks. For 9 to 52 pieces covering at least five sixths of the
+two padded sheets, it tests complementary assignments of up to nine
+blocks. When every shape occurs in pairs, the solver can also build a
+single cut tree and assign separate copies to the two sheets. Another
+grouping favors spans close to a part or sheet dimension and accounts
+for strips too narrow to reuse. The next trial accounts for the cost
+of losing a good match. A later pass can retain up to ten blocks.
+
+On 2 to 6 sheets with 9 to 40 parts, a final pass can also assign
+blocks to several sheets at once. For `min_film` each load can have a
+different length limit. This pass only tries to save a sheet or a
+paid mark at 90% to 100% fill by the padded rectangles. It tries
+three groupings, each with a budget of 350,000 operations. Max retains
+up to eleven blocks, Balanced and standard vacuum up to nine. Sheet
+Fast skips this pass. If the three groupings fail, the solver can keep
+alternative cutting trees that join similar edges. For each combination
+of load lengths it examines at most 30,000 pairs for standard vacuum
+and Balanced, or 85,000 and 100,000 in two passes for `min_film`.
+On fixed-size sheets Max tries three edge tolerances at up to 125,000
+pairs each, favoring a full span. The search accepts only disjoint trees
+covering all original instances. The limits on diagonal clearance do
+not change.
+
+For 6 to 192 parts on 2 to 32 sheets or loads with repeating sets of
+parts, another pass tries up to two reduced orders of 3 to 48 parts.
+It can repeat one cutting pattern two to eight times. The expanded
+layout must use fewer sheets or standard loads. In `min_film` the
+load count and the number of marks may not increase, and at equal
+counts the total feed must decrease. Part IDs, instance numbers and
+rotation permissions are checked after expanding the pattern.
+
+The solver can also restart a narrow contour search for a different set of parts on
+the last sheet. With automatic vacuum feed and at most 24 parts,
+the solver uses a smaller two-load search here. The deeper search
+can exchange parts between pairs of sheets after improving each
+sheet separately. These trials stop at fixed limits on the pair size,
+number of pairs and operations. If a sheet becomes unnecessary, the
+remaining sheets use the original stock ID and index sequence up to the
+new count.
+
+For a target of at least two ordinary sheets the solver has two more
+options if the previous constructions fall short. With 14 to 128
+instances it can choose the next part and its position together, scoring
+shared edges in free nesting or the remaining strips for a saw. With
+24 to 192 instances it can compare the fit on all open sheets before
+opening another one. The two searches have separate operation limits
+and discard incomplete proposals.
+
+The search considers alternative orders and orientations, including exact
+matches in free rectangles. It may add previously unplaced `qty_limit`
+instances if every placed instance can be retained within the same stock
+limit in a single window. Independent windows keep their original sets of
+parts. The single-format windows preserve stock IDs and index prefixes, rotation
+restrictions, the usable rectangle after trim, and the original oversized
+classification. For ordinary sheets the existing initial size check includes the effective gap.
+A vacuum table requires the gap only between parts. Edge contact is legal
+at zero gap. Overlapping interiors are always invalid.
+
+With the same instances and identical stock dimensions, fewer sheets means
+less waste for both objectives. At equal sheet count the final search
+protects the following measures on valid ordinary sheet layouts.
+
+- Total area of the bounding boxes around the placed parts, smaller is better.
+- Total bottom-right rectangular offcut area, both before and after allowing
+  for a future cutting gap, and the largest single physical corner offcut.
+- In guillotine mode, the sum of the largest bottom-right rectangles
+  that can each be separated in one piece using full cuts with the gap.
+- Mean utilization excluding the least-filled sheet when several are in use.
+
+A clear rectangle can still straddle a required saw cut. For a cuttable
+sheet, the solver follows the possible paths to the offcut in a cut tree.
+At each step it can remove the first group on the left or at the top
+that a through cut can separate. It reuses results for equal pairs of
+edges. This comparison does not change the shape of the API response.
+
+For these equal-count comparisons on ordinary sheets the solver also
+checks offcut connectivity on a 10 mm grid without expanding the parts
+for kerf. It ignores regions smaller than 50 cells and uses shared edges
+to determine connectivity. It does not increase the number of regions,
+the sum of their areas outside each sheet's largest region, or the area
+of enclosed pockets. The separate `summary.remnant` telemetry retains its
+original grid and thresholds.
+
+The same check limits extra space between parts. On each horizontal
+line the solver subtracts the part widths and the required gaps from the
+span between the outermost parts. It integrates the remainder over the
+sheet, then repeats vertically. The two directions can count the same
+opening twice. This score measures spacing and is separate from waste
+area. A deep search can try relocating one part within a sheet. At equal
+scores it favors more shared edge length and less space between parts.
+
+On sheets with 2 to 48 parts, the solver can also move strips as units.
+It groups overlapping projections, reorders the strips by depth and
+repeats on the other axis inside each strip. Groups without a dividing
+line keep their internal positions. This step keeps the parts on each
+sheet, their orientations and at least the previous shared edge length.
+The deep search can then reconsider the first cut on a single sheet
+with up to 40 parts. It evaluates alternative pairs of compact subtrees.
+Two trees with the same overall width and height can expose very
+different corners. Automatic vacuum feed uses this step only for
+loads with up to eight parts.
+
+On ordinary sheets the solver first tries to empty the least occupied
+sheet. If that fails, it can try up to three more sheets, ranked by
+the area of their largest piece, smallest first. Each attempt starts
+from the same layout. The solver tries the pieces of the target sheet
+in decreasing area order. For each one it
+can rebuild a receiving sheet or exchange parts between two sheets,
+with at most nine pieces in the exchange including the incoming piece.
+Before building trees it checks both subsets by area and by the
+height needed for pieces wider than half the sheet. It applies the
+same test on the other axis. A failed check leaves the remaining
+search budget available for other receiving sheets.
+All transfers must succeed. This step targets a uniform stock size,
+20 to 192 pieces on 5 to 48 sheets and at most five pieces per sheet
+on average. It runs only if a smaller padded layout is still possible
+according to the lower bound. If a construction has already saved a
+sheet, the solver can try this exchange once on the shorter layout.
+
+The solver can reserve a continuous offcut along either edge. On
+sheets with 3 to 32 pieces and less than 84% padded coverage it
+tries reduced working dimensions. Each candidate keeps all pieces
+on their original sheets. The solver checks the score, remaining
+offcuts and clearances against the original sheet. The trial shares
+one work limit across all sheets in a search window. The fast,
+balanced and maximum limits are 128, 256 and 48,000 probes for
+free nesting and 512, 2,000 and 48,000 for a saw. Automatic vacuum
+feed uses 2,000, explicit standard feed skips this step and
+`min_film` uses 8,000.
+
+After these operations the solver can move individual parts within
+and between sheets on jobs with up to 128 pieces and 32 sheets.
+It closes the space on a source sheet with up to 32 pieces, keeping
+the other parts in their original orientations. Max tries both axes
+with up to 60,000 probes and five rounds per axis. Balanced allows
+one round of 1,500 probes. Sheet Fast skips these moves. Automatic
+standard vacuum feed allows two rounds sharing 4,500 probes and
+preserves the sorted load lengths at equal load count.
+
+On `nested` and vacuum jobs a separate construction can use diagonal
+clearance. It measures the shortest distance between physical rectangles
+and rounds the required separation outwards to 0.001 mm. A lower bound
+computed using rectangles padded by the full gap applies only to the
+padded search.
+
+On a load with 3 to 12 pieces, `min_film` can also try placing
+parts along two opposite edges of a shorter band. It tests both
+axes, sharing up to 24,000 placement trials across the loads.
+This construction has to remove a paid mark. It measures the end
+of the physical part including the starting trim, excluding the gap
+at the far edge. An end exactly on a mark incurs no extra charge.
+
+After the mark search, `min_film` can move a part within a load,
+transfer it to another load or exchange two parts. It tries three ways
+to close the free space, each with a budget of 180,000 probes and up to
+six successive moves. This pass considers 2 to 128 instances on up to
+32 loads and changes only loads containing at most 32 parts. It cannot
+increase the load count or the number of paid marks. When both counts
+stay the same it must shorten the total physical feed along the long axis.
+
+For jobs with a positive gap, 4 to 20 parts and 2 to 6 loads,
+`min_film` can also repair conflicting placements near the next
+cheaper mark. It tests feed totals within two gaps of the incumbent,
+using at most 1,750,000 position checks. After local transfers a second
+attempt is possible with 3 or more loads and an average of at least
+4 pieces per load. It searches within four gaps, with up to 1,150,000
+checks for fixed orientations or 2,700,000 if a part has two fitting
+orientations. Both attempts require fewer marks without adding loads.
+
+New guillotine layouts must admit recursive full-width or full-height cuts
+with the requested gap. Restoring a missing cut sequence has priority over
+secondary offcut metrics. If the original placement has no cut sequence
+and repairs at the original sheet count fail, the solver can try one
+additional sheet of the same size within the stated stock quantities.
+This last attempt is limited to uniform sheet sizes and up to 4,096
+instances. Profile-pool winners keep their lead-utilization and rescue
+guards. If no acceptable repair is found, the previous geometry remains
+in the response. The API returns placements only. Verify a cutting
+sequence before sending a layout to a saw.
+
+On plain GA requests, smart retry may use MaxRects to propose a
+different guillotine layout. The retry strategy is reported as
+`maxrects_cut_tree`. The attempt can win only after all sheets pass the
+recursive cut check for the original request. The layout mode stays
+`guillotine`, including when the caller uses the default mode.
+
+Vacuum tables use their own criteria. With the same parts, explicit
+`standard` directions retain the row membership and feed length unless a
+load can be saved. Reordering whole rows and the parts within each row
+can leave a larger corner offcut. The selected axis stays fixed.
+Automatic direction also permits a more compact plan at equal load count
+if no feed extent increases in sorted order. With the same inventory and
+load count it also checks offcut connectivity and tries individual moves.
+An increase in the internal spacing score must fit within the area of
+the full-width strip saved by shortening the feed. At equal feed length,
+the score cannot increase. The `min_film` comparison ranks
+load count, film marks, then total length on the original long axis. A
+shorter or cheaper film plan can change the shape of the remaining offcut.
+When the marks and the length are both unchanged, the final pass also
+protects the connectivity of the offcuts and the internal spacing score.
 
 ### rotation
 
@@ -546,7 +849,13 @@ the `engine: "heuristic"` path. Each iteration destroys a stochastic window of
 sheets (always including the emptiest) and repacks it; strictly-fewer-sheet
 repacks are accepted, and equal-sheet repacks are accepted when they
 concentrate free area onto one sheet. Deadline-bounded by `time_limit_ms`.
-Usually enabled via `cut_quality: "max"` rather than directly.
+On guillotine jobs the solver retains the latest cuttable layout for
+the current sheet count. A same-count move after a long pause in
+progress can also preserve a checkpoint. At the end of the search,
+the checkpoint can win if its reusable corner area is larger and the
+total area of its occupied envelopes is smaller. Saving a sheet clears
+both retained layouts.
+Use `cut_quality: "max"` to enable LNS with the standard settings.
 
 ```json
 {
@@ -746,7 +1055,7 @@ Successful response:
 | `portfolio` | object/null | Present when portfolio is used. |
 | `beam` | object/null | Present when beam is used. |
 | `alns` | object/null | Present when ALNS is used. |
-| `candidate_selection` | object/null | Top-K candidate scoring telemetry. |
+| `candidate_selection` | object/null | Candidate scoring telemetry. A winning refinement sets `source` to `placement_refinement`. |
 | `profile_pool` | object/null | Present when profile pool is enabled. |
 | `retry` | object/null | Present when smart retry performed recovery attempts. |
 | `partition` | object/null | Present when partition mode is enabled. |
@@ -846,6 +1155,12 @@ Fields:
 - `svg`: final layout SVG. Present when `params.include_svg=true`.
 - `group_shift_before_svg`: optional before-state SVG when `group_shift.debug_artifacts=true`.
 - `group_shift_diff_svg`: optional diff SVG when `group_shift.debug_artifacts=true`.
+
+When a refinement wins, `summary.candidate_selection.winner_*`, sheet and
+waste totals, offcut metrics and enabled SVG artifacts describe the emitted
+layout. Candidate counters count distinct constructions scored and the
+accepted final replacement. Restart, consolidation, portfolio and retry
+counters describe the stages that produced the starting layout.
 
 ## profile_pool telemetry
 
@@ -970,6 +1285,7 @@ When `params.layout_mode = "vacuum_table"`, `summary.vacuum` is present:
 Important fields:
 
 - `chosen_direction`: actual row direction selected after scoring.
+- `strategy`: `min_film_search` when the `min_film` search plan was chosen.
 - `strategy`: `width_first_nested` for the 2D nested planner (Auto and,
   up to 256 parts, directional `width`/`height` profiles; it keeps each part's
   allowed orientation, so `rotation: "forbid"` parts are never turned),
@@ -1010,6 +1326,14 @@ HTTP statuses:
 | `408` | `TIMEOUT` | Optimization timed out. |
 | `429` | `OVERLOADED` | Optimize queue wait timed out (or queueing disabled) while all slots were busy. |
 | `500` | `INTERNAL` | Internal service error. |
+
+Each admitted HTTP request shares one concurrency slot with all of its
+blocking computations. If the handler is dropped, the search receives a
+stop signal. A running computation can finish its current unit of work
+before observing the signal. Its slot stays occupied until it exits. This
+also applies to vacuum planning, initial placement and layout refinement.
+The response timeout of a client is independent of when the server observes
+a disconnect.
 
 ## Validation Limits
 

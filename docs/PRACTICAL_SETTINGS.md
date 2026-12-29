@@ -264,11 +264,22 @@ Do not use it as the only global default for all requests, because it increases 
 `engine: "ga"` (default) runs the genetic optimizer inside the request time
 budget. On small and medium jobs it usually beats pure construction.
 
-`engine: "heuristic"` skips the GA and returns the best multi-variant FFD
-construction immediately. On large jobs the GA cannot converge within any
-practical budget and rides the same construction floor anyway, so the heuristic
-returns an equivalent layout ~25-40x faster (for example, 50 sheets in ~130 ms
-instead of ~3 s).
+`engine: "heuristic"` skips GA restarts. Both engines can refine the final
+placements. Mixed stock sizes are refined in separate groups of sheets.
+For small mixed orders the solver also checks whether the same parts
+can use cheaper combinations of available sheet sizes by area. Use
+`min_waste` when two small sheets are preferable to one large sheet
+with more waste. Use `min_sheets` to minimize sheet changes first.
+The search tries different orders and legal orientations. At equal sheet count it
+prefers compact layouts with usable corner offcuts. Compare the same job
+and limits before choosing an engine. See the [selection rules](API_SPEC.md#final-layout-selection).
+
+Use `nested` when the tool can move around the edges of a part. In a
+dense layout four groups can surround a fifth, leaving no straight
+cut across the sheet. Use `guillotine` for a saw. If an initial layout
+cannot be cut, repair may consume a spare sheet. Set `stock.qty` to a
+positive quantity for a finite supply. A missing quantity or zero
+means unlimited stock. Check the sequence of cuts before machining.
 
 Practical large-job profile:
 
@@ -286,12 +297,11 @@ Practical large-job profile:
 
 `cut_quality` tiers (heuristic path only):
 
-- `"fast"` — construction floor only; milliseconds. Use for previews and
-  quick estimates.
-- `"balanced"` — sheet consolidation; ~tens of ms, typically about -1% sheets.
-  Good default for production heuristic runs.
-- `"max"` — consolidation + anytime LNS bounded by `time_limit_ms`; ~2-3 s,
-  deepest search. Use for final layouts on large jobs.
+- Use `"fast"` for previews and quick estimates.
+- Use `"balanced"` to try consolidating under-filled sheets.
+- Use `"max"` to add LNS and a wider placement search. This is most useful
+  when saving a sheet matters more than preview latency. The search budget
+  and final geometry checks are separate, so allow time for both.
 
 Rules of thumb:
 
@@ -303,6 +313,27 @@ Rules of thumb:
   extra post-processing;
 - explicit `consolidate`/`lns` objects are research-level overrides; prefer
   the `cut_quality` tier.
+
+### Comparing layouts on repeat orders
+
+Keep the active stock, trim, allowed orientations and gap identical. Check
+the number and identity of placed copies first. For the same parts on
+identical stock, saving one sheet removes exactly one usable sheet area
+from the reported waste. At equal sheet count the amount of waste stays
+constant. Look for a larger rectangular offcut, fewer separate pieces of
+scrap and tighter occupied bounds.
+
+Large orders with many repeats can benefit from the pattern search even
+in `fast`. Use `max` for difficult mixes or when a single additional
+sheet matters. A free nesting can arrange parts around a center gap that
+prevents a full cut. Use `guillotine` for a saw and check the proposed
+cut sequence in the machine software. FreeCut returns placement geometry.
+
+If you need a reusable strip on a lightly loaded sheet, start with
+`fast`. Use `cut_quality: "max"` on the heuristic engine for more
+trials at reduced working widths and heights. Each trial keeps the
+original sheet size, trim and cutting gap. Check the actual width
+and length of the offcut against the next job.
 
 ## Practical Group Shift Settings
 
@@ -665,10 +696,18 @@ Practical notes:
   more film length, then packs whole rows into table loads; if its bounded
   search cannot improve safely, it uses the same-axis legacy layout;
 - the dedicated width-first planner is used only for `direction: "optimal"`;
-  explicit `direction: "width"` and `"height"` retain the legacy directional
-  planners on their raw API axes;
+  explicit `direction: "width"` and `"height"` use the raw API axes.
+  At equal load count and with the same parts, `standard` may reorder
+  whole rows and the parts within each row. When a full 2D layout can
+  save a load or place more copies within the stock limit, it can replace
+  those rows while keeping the chosen axis;
 - do not expose GA, profile-pool, or group-shift controls for this profile, because the vacuum path bypasses those search modes;
 - interpret `kerf_mm + spacing_mm` as the minimum clearance between neighboring parts; extra slack should move outside the main part cluster, primarily to the right/bottom.
+
+For `vacuum.algorithm = "min_film"`, compare the number of loads, paid
+marks and total feed separately. Moving one piece to a different load
+may shorten the material consumed even when the bill stays the same.
+Conversely, saving a mark can justify a longer feed.
 
 ## What To Show In A UI
 
@@ -836,3 +875,5 @@ Research preset for searching high-quality layouts:
 8. Keep `profile_pool.seed_offsets` for expensive quality mode or research.
 9. Treat `waste_percent` as necessary but not sufficient; inspect SVG for important jobs.
 10. For group-shift quality, inspect `summary.group_shift.contact_gain_mm`, `moves_applied`, and before/diff SVG.
+11. Match placed and unplaced copies by `(item_id, instance)`. Repeated rows of an ID continue the same sequence, starting at 1 for the first row.
+12. Allow time for the optimizer to finish work already in progress after cancellation. A running worker retains its concurrency slot until it exits.

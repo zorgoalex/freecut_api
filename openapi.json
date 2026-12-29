@@ -6,7 +6,7 @@
     "license": {
       "name": ""
     },
-    "version": "0.1.0"
+    "version": "0.2.0+20261228.1"
   },
   "paths": {
     "/health/live": {
@@ -706,7 +706,7 @@
           },
           "source": {
             "type": "string",
-            "description": "Selection source (currently top-K population scoring inside restart)."
+            "description": "Selection source, including `placement_refinement` for a new final layout."
           },
           "top_k_requested": {
             "type": "integer",
@@ -1952,7 +1952,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Strategies used for each attempt beyond the first, in order.\nEmpty when no retry was needed."
+            "description": "Strategies used for each attempt beyond the first, in order.\n`maxrects_cut_tree` proposes a new guillotine candidate that must\npass the through-cut check on every sheet before it can win.\nEmpty when no retry was needed."
           }
         }
       },
@@ -2258,6 +2258,13 @@
           }
         }
       },
+      "VacuumAlgorithm": {
+        "type": "string",
+        "enum": [
+          "standard",
+          "min_film"
+        ]
+      },
       "VacuumDirection": {
         "type": "string",
         "enum": [
@@ -2269,6 +2276,14 @@
       "VacuumParams": {
         "type": "object",
         "properties": {
+          "algorithm": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/VacuumAlgorithm"
+              }
+            ],
+            "nullable": true
+          },
           "direction": {
             "allOf": [
               {

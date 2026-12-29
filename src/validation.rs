@@ -354,8 +354,10 @@ pub fn validate_request(
         validate_trim_against_stock(&req.params.trim_mm, stock)?;
     }
 
-    let total_instances: u32 = req.items.iter().map(|item| item.qty).sum();
-    if total_instances > limits.max_instances {
+    // Validate the full count before assigning one-based copy numbers.
+    // Even several individually valid u32 quantities can exceed u32::MAX.
+    let total_instances: u64 = req.items.iter().map(|item| u64::from(item.qty)).sum();
+    if total_instances > u64::from(limits.max_instances) {
         return Err(ValidationError {
             error_code: "CONSTRAINT_ERROR",
             message: "total item instances exceed max".to_string(),

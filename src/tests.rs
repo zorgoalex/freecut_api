@@ -1339,7 +1339,7 @@ async fn optimize_vacuum_width_first_balances_heterogeneous_parts_across_loads()
         "params": {
             "kerf_mm": 50.0,
             "spacing_mm": 0.0,
-            "trim_mm": { "left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0 },
+            "trim_mm": { "left": 0.0, "right": 0.0, "top": 0.0, "bottom": 200.0 },
             "objective": "min_waste",
             "layout_mode": "vacuum_table",
             "vacuum": { "direction": "optimal" },
@@ -1414,7 +1414,7 @@ async fn optimize_vacuum_explicit_width_keeps_directional_legacy() {
     let body = serde_json::json!({
         "units": "mm",
         "stock": [
-            { "id": "vacuum_1050x1100", "width_mm": 1050.0, "height_mm": 1100.0, "qty": 2 }
+            { "id": "vacuum_1050x900", "width_mm": 1050.0, "height_mm": 900.0, "qty": 2 }
         ],
         "items": [
             { "id": "a", "width_mm": 600.0, "height_mm": 400.0, "qty": 1, "rotation": "forbid", "pattern_direction": "none" },
@@ -1481,7 +1481,7 @@ async fn optimize_vacuum_width_first_is_invariant_to_stock_transpose() {
         "params": {
             "kerf_mm": 50.0,
             "spacing_mm": 0.0,
-            "trim_mm": { "left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0 },
+            "trim_mm": { "left": 0.0, "right": 200.0, "top": 0.0, "bottom": 0.0 },
             "objective": "min_waste",
             "layout_mode": "vacuum_table",
             "vacuum": { "direction": "optimal" },
@@ -1588,7 +1588,7 @@ async fn optimize_vacuum_width_first_preserves_qty_limit_conservation() {
         "params": {
             "kerf_mm": 50.0,
             "spacing_mm": 0.0,
-            "trim_mm": { "left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0 },
+            "trim_mm": { "left": 0.0, "right": 0.0, "top": 0.0, "bottom": 100.0 },
             "objective": "min_waste",
             "layout_mode": "vacuum_table",
             "vacuum": { "direction": "optimal" },
@@ -1652,12 +1652,14 @@ async fn optimize_vacuum_nested_respects_texture_rotation_and_asymmetric_trim() 
     assert_eq!(
         json.pointer("/summary/vacuum/placed_count")
             .and_then(Value::as_u64),
-        Some(3)
+        Some(4)
     );
     let placements = json
         .pointer("/solutions/0/placements")
         .and_then(Value::as_array)
         .expect("expected placements");
+    assert_eq!(placements.len(), 4);
+    assert_eq!(json["summary"]["vacuum"]["unplaced_count"], 0);
     assert!(placements.iter().all(|placement| {
         placement.get("rotated").and_then(Value::as_bool) == Some(false)
             && placement.get("pattern_direction").and_then(Value::as_str) == Some("along_width")
@@ -1764,6 +1766,179 @@ async fn optimize_vacuum_directional_textured_fills_sheet_tail_before_new_sheet(
             && placement.get("width_mm").and_then(Value::as_f64) == Some(985.0)
             && placement.get("height_mm").and_then(Value::as_f64) == Some(100.0)
     }));
+}
+
+/// Real «вдоль полотна» bath (order 2967): 18 textured parts, kerf 80 mm.
+fn film_bath_request(algorithm: Option<&str>) -> String {
+    let parts: [(&str, f64, f64); 18] = [
+        ("66347", 476.0, 907.0),
+        ("66349", 447.0, 907.0),
+        ("66348", 476.0, 397.0),
+        ("66350", 447.0, 397.0),
+        ("66342", 246.0, 397.0),
+        ("66346", 621.0, 397.0),
+        ("66353", 1025.0, 100.0),
+        ("66402", 900.0, 100.0),
+        ("66345", 621.0, 907.0),
+        ("66341", 246.0, 907.0),
+        ("66343", 597.0, 860.0),
+        ("66352", 325.0, 1410.0),
+        ("66340", 613.0, 757.0),
+        ("66344", 597.0, 397.0),
+        ("66351", 100.0, 1307.0),
+        ("66355", 850.0, 100.0),
+        ("66354", 616.0, 100.0),
+        ("66403", 550.0, 100.0),
+    ];
+    let mut vacuum = serde_json::json!({ "direction": "height" });
+    if let Some(algorithm) = algorithm {
+        vacuum["algorithm"] = Value::from(algorithm);
+    }
+    serde_json::json!({
+        "units": "mm",
+        "stock": [{ "id": "bath", "width_mm": 1050.0, "height_mm": 2800.0, "qty": 0 }],
+        "items": parts.iter().map(|(id, width, height)| serde_json::json!({
+            "id": format!("det-{id}"), "width_mm": width, "height_mm": height, "qty": 1,
+            "rotation": "forbid", "pattern_direction": "along_height"
+        })).collect::<Vec<_>>(),
+        "params": {
+            "kerf_mm": 80.0,
+            "spacing_mm": 0.0,
+            "trim_mm": { "left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0 },
+            "objective": "min_sheets",
+            "layout_mode": "vacuum_table",
+            "vacuum": vacuum,
+            "include_svg": false
+        }
+    })
+    .to_string()
+}
+
+/// End of each sheet along the film (y on a portrait bath sheet).
+fn film_ends(json: &Value) -> Vec<f64> {
+    json.get("solutions")
+        .and_then(Value::as_array)
+        .expect("expected solutions")
+        .iter()
+        .map(|solution| {
+            solution
+                .get("placements")
+                .and_then(Value::as_array)
+                .expect("expected placements")
+                .iter()
+                .map(|placement| {
+                    placement.get("y_mm").and_then(Value::as_f64).unwrap()
+                        + placement.get("height_mm").and_then(Value::as_f64).unwrap()
+                })
+                .fold(0.0, f64::max)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn optimize_vacuum_min_film_ends_last_sheet_before_first_film_mark() {
+    // Standard planning ends all three sheets past 1.8 m (9.3 m of film); a
+    // hand-made layout reaches 937 mm on the last one (8.3 m). Min-film keeps
+    // three sheets and stops the last one before the 0.8 m mark (7.3 m).
+    let app = app_for_test();
+    let (status, json) =
+        post_json(&app, "/v1/optimize", &film_bath_request(Some("min_film"))).await;
+    assert_eq!(status, StatusCode::OK, "body: {json}");
+    assert_eq!(
+        json.pointer("/summary/vacuum/strategy").and_then(Value::as_str),
+        Some("min_film_search")
+    );
+    assert_eq!(
+        json.pointer("/summary/vacuum/placed_count").and_then(Value::as_u64),
+        Some(18)
+    );
+    assert!(
+        json.pointer("/summary/vacuum/min_clearance_mm")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            >= 80.0 - 0.001,
+        "body: {json}"
+    );
+    let ends = film_ends(&json);
+    assert_eq!(ends.len(), 3, "ends: {ends:?}");
+    assert!(ends[2] <= 800.0, "ends: {ends:?}");
+    let placements = json
+        .get("solutions")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .flat_map(|solution| solution.get("placements").and_then(Value::as_array).unwrap())
+        .collect::<Vec<_>>();
+    assert!(placements.iter().all(|placement| {
+        let x = placement.get("x_mm").and_then(Value::as_f64).unwrap();
+        let width = placement.get("width_mm").and_then(Value::as_f64).unwrap();
+        placement.get("rotated").and_then(Value::as_bool) == Some(false)
+            && x >= 0.0
+            && x + width <= 1050.001
+    }));
+}
+
+#[tokio::test]
+async fn optimize_vacuum_standard_algorithm_is_the_default() {
+    let app = app_for_test();
+    let (_, implicit) = post_json(&app, "/v1/optimize", &film_bath_request(None)).await;
+    let (status, explicit) =
+        post_json(&app, "/v1/optimize", &film_bath_request(Some("standard"))).await;
+    assert_eq!(status, StatusCode::OK, "body: {explicit}");
+    assert_eq!(implicit.get("solutions"), explicit.get("solutions"));
+    assert_eq!(
+        explicit
+            .pointer("/summary/vacuum/strategy")
+            .and_then(Value::as_str),
+        Some("width_first_nested")
+    );
+    assert_eq!(film_ends(&explicit).len(), 3);
+}
+
+#[tokio::test]
+async fn optimize_vacuum_min_film_rotates_parts_that_allow_it() {
+    let app = app_for_test();
+    let body = serde_json::json!({
+        "units": "mm",
+        "stock": [{ "id": "bath", "width_mm": 1050.0, "height_mm": 2800.0, "qty": 0 }],
+        "items": [
+            { "id": "long", "width_mm": 2000.0, "height_mm": 500.0, "qty": 2, "rotation": "allow_90", "pattern_direction": "none" }
+        ],
+        "params": {
+            "kerf_mm": 20.0,
+            "spacing_mm": 0.0,
+            "trim_mm": { "left": 0.0, "right": 0.0, "top": 0.0, "bottom": 0.0 },
+            "objective": "min_sheets",
+            "layout_mode": "vacuum_table",
+            "vacuum": { "direction": "optimal", "algorithm": "min_film" },
+            "include_svg": false
+        }
+    })
+    .to_string();
+    let (status, json) = post_json(&app, "/v1/optimize", &body).await;
+    assert_eq!(status, StatusCode::OK, "body: {json}");
+    assert_eq!(
+        json.pointer("/summary/used_stock_count").and_then(Value::as_u64),
+        Some(1),
+        "body: {json}"
+    );
+    let placements = json
+        .pointer("/solutions/0/placements")
+        .and_then(Value::as_array)
+        .expect("expected placements");
+    assert_eq!(placements.len(), 2);
+    assert!(placements.iter().all(|placement| {
+        placement.get("width_mm").and_then(Value::as_f64) == Some(500.0)
+            && placement.get("height_mm").and_then(Value::as_f64) == Some(2000.0)
+    }));
+}
+
+#[tokio::test]
+async fn optimize_vacuum_unknown_algorithm_returns_422() {
+    let app = app_for_test();
+    let body = film_bath_request(Some("fastest"));
+    let (status, json) = post_json(&app, "/v1/optimize", &body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {json}");
 }
 
 #[tokio::test]
@@ -2937,6 +3112,22 @@ async fn invalid_json_returns_400() {
 }
 
 #[tokio::test]
+async fn version_matches_package_and_openapi() {
+    let app = app_for_test();
+    let expected = env!("CARGO_PKG_VERSION");
+    let (status, version) = get_json(&app, "/version").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(version["service"], "freecut");
+    assert_eq!(version["version"], expected);
+
+    let (status, schema) = get_json(&app, "/openapi.json").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(schema["info"]["version"], expected);
+    let snapshot: Value = serde_json::from_str(include_str!("../openapi.json")).unwrap();
+    assert_eq!(snapshot["info"]["version"], expected);
+}
+
+#[tokio::test]
 async fn openapi_available() {
     let app = app_for_test();
     let (status, json) = get_json(&app, "/openapi.json").await;
@@ -3921,4 +4112,625 @@ async fn benchmark_alns_vs_standard_250() {
         "alns": alns,
     });
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
+}
+
+#[tokio::test]
+async fn vacuum_packs_a_single_load_in_both_directions_without_rotating() {
+    // Two rows would be 1250 mm high. A non-slicing arrangement uses only
+    // 1050 x 1050 mm with a full 50 mm between each neighbouring pair.
+    let app = app_for_test();
+    for (width, height, axis) in [(1050, 1100, "width"), (1100, 1050, "height")] {
+        for (direction, qty) in [("optimal", 2), (axis, 2), ("optimal", 1), (axis, 1)] {
+            let body = serde_json::json!({
+                "units": "mm",
+                "stock": [{ "id":"table", "width_mm":width, "height_mm":height, "qty":qty }],
+                "items": [
+                    { "id":"a", "width_mm":600, "height_mm":400, "qty":2,
+                      "rotation":"forbid", "pattern_direction":"none" },
+                    { "id":"b", "width_mm":400, "height_mm":600, "qty":2,
+                      "rotation":"forbid", "pattern_direction":"none" }
+                ],
+                "params":{
+                    "kerf_mm":50, "spacing_mm":0, "objective":"min_waste",
+                    "trim_mm":{"left":0,"right":0,"top":0,"bottom":0},
+                    "layout_mode":"vacuum_table", "vacuum":{"direction":direction},
+                    "include_svg":true
+                }
+            });
+            let (status, json) = post_json(&app, "/v1/optimize", &body.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["summary"]["used_stock_count"], 1);
+            let summary = &json["summary"]["vacuum"];
+            assert_eq!(summary["chosen_direction"], axis);
+            assert_eq!(summary["strategy"], "width_first_nested");
+            assert_eq!(summary["placed_count"], 4);
+            assert_eq!(summary["unplaced_count"], 0);
+            let placements = json["solutions"][0]["placements"].as_array().unwrap();
+            let svg = json["artifacts"]["svg"].as_str().unwrap();
+            let mut ids = Vec::new();
+            for (i, p) in placements.iter().enumerate() {
+                let id = p["item_id"].as_str().unwrap();
+                ids.push((id, p["instance"].as_u64().unwrap()));
+                assert_eq!(p["rotated"], false);
+                let x = p["x_mm"].as_f64().unwrap();
+                let y = p["y_mm"].as_f64().unwrap();
+                let w = p["width_mm"].as_f64().unwrap();
+                let h = p["height_mm"].as_f64().unwrap();
+                assert_eq!(
+                    (w, h),
+                    if id == "a" {
+                        (600.0, 400.0)
+                    } else {
+                        (400.0, 600.0)
+                    }
+                );
+                assert!(x >= 0.0 && x + w <= width as f64);
+                assert!(y >= 0.0 && y + h <= height as f64);
+                assert!(svg.contains(&placement_rect_snippet(p).unwrap()));
+                for q in &placements[..i] {
+                    let dx = x - q["x_mm"].as_f64().unwrap();
+                    let dy = y - q["y_mm"].as_f64().unwrap();
+                    assert!(
+                        dx >= q["width_mm"].as_f64().unwrap() + 50.0
+                            || -dx >= w + 50.0
+                            || dy >= q["height_mm"].as_f64().unwrap() + 50.0
+                            || -dy >= h + 50.0
+                    );
+                }
+            }
+            ids.sort_unstable();
+            assert_eq!(ids, [("a", 1), ("a", 2), ("b", 1), ("b", 2)]);
+        }
+    }
+}
+
+fn mixed_rotation_order() -> Value {
+    let parts = [
+        (130, 320, "allow_90"),
+        (360, 320, "forbid"),
+        (140, 260, "allow_90"),
+        (280, 120, "forbid"),
+        (200, 290, "forbid"),
+        (120, 140, "forbid"),
+        (240, 90, "allow_90"),
+        (1000, 1000, "forbid"),
+    ];
+    let items = parts
+        .iter()
+        .enumerate()
+        .map(|(i, &(w, h, rotation))| {
+            serde_json::json!({
+                "id":format!("part{i}"),"width_mm":w,"height_mm":h,
+                "qty":1,"rotation":rotation,"pattern_direction":"none"
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "units":"mm",
+        "params":{
+            "objective":"min_sheets", "layout_mode":"nested", "engine":"heuristic",
+            "retry_strategy":"disabled", "cut_quality":"fast", "seed":6678623,
+            "kerf_mm":0, "spacing_mm":0, "trim_mm":{"left":0,"right":0,"top":0,"bottom":0},
+            "group_shift":{"enabled":true, "debug_artifacts":true}
+        },
+        "stock":[{"id":"board","width_mm":500,"height_mm":700,"qty":0}],
+        "items":items
+    })
+}
+
+#[tokio::test]
+async fn nested_recovers_last_piece_and_reports_only_the_real_oversize() {
+    let app = app_for_test();
+    for qty in [0, 1] {
+        let mut req = mixed_rotation_order();
+        req["stock"][0]["qty"] = qty.into();
+        let (status, response) = post_json(&app, "/v1/optimize", &req.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let summary = &response["summary"];
+        assert_eq!(summary["used_stock_count"], 1);
+        assert_eq!(response["solutions"].as_array().unwrap().len(), 1);
+        let missed = response["unplaced_items"].as_array().unwrap();
+        assert_eq!(missed.len(), 1);
+        assert_eq!(missed[0]["reason"], "oversized");
+        assert_eq!(missed[0]["item_id"], "part7");
+        let winner = &summary["candidate_selection"];
+        assert_eq!(winner["source"], "placement_refinement");
+        assert_eq!(winner["winner_used_stock_count"], 1);
+        assert_eq!(
+            winner["winner_waste_area_mm2"],
+            summary["total_waste_area_mm2"]
+        );
+        assert!(summary["remnant"].is_object());
+        let artifacts = &response["artifacts"];
+        for key in ["svg", "group_shift_before_svg", "group_shift_diff_svg"] {
+            assert!(artifacts[key].as_str().unwrap().contains("<svg"));
+        }
+        let placed = response["solutions"][0]["placements"].as_array().unwrap();
+        assert_eq!(placed.len(), 7);
+        let mut used = 0.0;
+        for item in &req["items"].as_array().unwrap()[..7] {
+            let p = placed.iter().find(|p| p["item_id"] == item["id"]).unwrap();
+            assert_eq!(p["instance"], 1);
+            if item["rotation"] == "forbid" {
+                assert_eq!(p["rotated"], false);
+            }
+            used += item["width_mm"].as_f64().unwrap() * item["height_mm"].as_f64().unwrap();
+            assert!(artifacts["svg"]
+                .as_str()
+                .unwrap()
+                .contains(&placement_rect_snippet(p).unwrap()));
+        }
+        assert_eq!(
+            summary["total_waste_area_mm2"].as_f64(),
+            Some(500.0 * 700.0 - used)
+        );
+    }
+}
+
+#[tokio::test]
+async fn smart_retry_keeps_default_and_explicit_guillotine_cuttable() {
+    for default in [true, false] {
+        let mut req = mixed_rotation_order();
+        req["params"]["retry_strategy"] = "smart".into();
+        if default {
+            req["params"].as_object_mut().unwrap().remove("layout_mode");
+        } else {
+            req["params"]["layout_mode"] = "guillotine".into();
+        }
+        let result = crate::optimizer::optimize_request(
+            serde_json::from_value(req).unwrap(),
+            &AppConfig::from_env(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.summary.layout_mode,
+            crate::models::LayoutMode::Guillotine
+        );
+        assert_eq!(result.unplaced_items.len(), 1);
+        assert_eq!(result.solutions.len(), 2);
+        assert!(result
+            .solutions
+            .iter()
+            .all(|s| crate::packing::valid_sheet(s, 0.0, true)));
+    }
+}
+
+#[tokio::test]
+async fn full_width_piece_keeps_legacy_edge_clearance_per_mode() {
+    let app = app_for_test();
+    for (mode, placed) in [("nested", 1), ("guillotine", 1), ("vacuum_table", 2)] {
+        let mut req = mixed_rotation_order();
+        req["params"]["layout_mode"] = mode.into();
+        req["params"]["kerf_mm"] = 5.into();
+        req["params"].as_object_mut().unwrap().remove("group_shift");
+        req["items"] = serde_json::json!([
+            {"id":"wide","width_mm":500,"height_mm":100,"qty":1,"rotation":"forbid","pattern_direction":"none"},
+            {"id":"small","width_mm":100,"height_mm":100,"qty":1,"rotation":"forbid","pattern_direction":"none"}
+        ]);
+        let (status, response) = post_json(&app, "/v1/optimize", &req.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(
+            response["solutions"][0]["placements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            placed
+        );
+        if placed == 1 {
+            assert_eq!(response["unplaced_items"][0]["item_id"], "wide");
+            assert_eq!(response["unplaced_items"][0]["reason"], "oversized");
+        }
+    }
+}
+
+#[tokio::test]
+async fn smart_ga_retry_cannot_use_an_unsliceable_one_sheet_pinwheel() {
+    for default in [true, false] {
+        let mut req = serde_json::json!({
+            "units":"mm",
+            "params":{
+                "engine":"ga","ga_profile":"fast","ga_override":{"epochs":10},
+                "objective":"min_waste","restarts":1,"seed":978,
+                "time_limit_ms":1200,"retry_strategy":"smart","max_retry_attempts":2,
+                "trim_mm":{"left":0,"right":0,"top":0,"bottom":0},
+                "kerf_mm":0,"spacing_mm":0
+            },
+            "stock":[{"id":"board","width_mm":500,"height_mm":500,"qty":2}],
+            "items":[
+                {"id":"a","width_mm":300,"height_mm":200,"qty":2,"rotation":"forbid","pattern_direction":"none"},
+                {"id":"b","width_mm":200,"height_mm":300,"qty":2,"rotation":"forbid","pattern_direction":"none"}
+            ]
+        });
+        if !default {
+            req["params"]["layout_mode"] = "guillotine".into();
+        }
+        let result = crate::optimizer::optimize_request(
+            serde_json::from_value(req.clone()).unwrap(),
+            &AppConfig::from_env(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.summary.layout_mode,
+            crate::models::LayoutMode::Guillotine
+        );
+        let retry = result.summary.retry.unwrap();
+        assert_eq!(retry.attempts, 2);
+        assert_eq!(retry.strategies, ["maxrects_cut_tree"]);
+        assert!(result.unplaced_items.is_empty());
+        assert_eq!(result.solutions.len(), 2);
+        assert!(result
+            .solutions
+            .iter()
+            .all(|s| crate::packing::valid_sheet(s, 0., true)));
+        req["params"]["layout_mode"] = "nested".into();
+        let other = crate::optimizer::optimize_request(
+            serde_json::from_value(req).unwrap(),
+            &AppConfig::from_env(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(other.solutions.len(), 1);
+        assert!(other.unplaced_items.is_empty());
+        assert!(!crate::packing::sliceable(
+            &other.solutions[0].placements,
+            0.
+        ));
+    }
+}
+
+fn repeated_id_request(mode: &str, algorithm: &str) -> Value {
+    let mut body = serde_json::json!({
+        "units": "mm",
+        "stock": [{"id":"table","width_mm":1000,"height_mm":1000,"qty":1}],
+        "items": [
+            {"id":"A","width_mm":600,"height_mm":700,"qty":1,"rotation":"forbid","pattern_direction":"none"},
+            {"id":"A","width_mm":600,"height_mm":700,"qty":1,"rotation":"forbid","pattern_direction":"none"},
+            {"id":"B","width_mm":1000,"height_mm":300,"qty":1,"rotation":"forbid","pattern_direction":"none"}
+        ],
+        "params": {
+            "layout_mode":mode,"kerf_mm":0,"spacing_mm":0,"seed":7,
+            "trim_mm":{"left":0,"right":0,"top":0,"bottom":0},"objective":"min_sheets",
+            "include_svg":true, "engine":"heuristic","retry_strategy":"disabled"
+        }
+    });
+    if mode == "vacuum_table" {
+        body["params"]["vacuum"] = serde_json::json!({"direction":"width","algorithm":algorithm});
+    }
+    body
+}
+
+#[tokio::test]
+async fn repeated_ids_keep_placed_and_missing_copies_distinct() {
+    let app = app_for_test();
+    for (mode, algorithm) in [
+        ("vacuum_table", "standard"),
+        ("vacuum_table", "min_film"),
+        ("nested", ""),
+        ("guillotine", ""),
+    ] {
+        let body = repeated_id_request(mode, algorithm);
+        let (status, data) = post_json(&app, "/v1/optimize", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{data}");
+        let placed = data["solutions"][0]["placements"].as_array().unwrap();
+        let pending = data["unplaced_items"].as_array().unwrap();
+        assert_eq!((placed.len(), pending.len()), (2, 1), "{mode} {algorithm}");
+        assert_eq!(pending[0]["reason"], "qty_limit");
+        let mut keys: Vec<_> = placed
+            .iter()
+            .chain(pending)
+            .map(|p| {
+                (
+                    p["item_id"].as_str().unwrap(),
+                    p["instance"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [("A", 1), ("A", 2), ("B", 1)]);
+        if mode == "vacuum_table" {
+            assert_eq!(data["summary"]["vacuum"]["unplaced_count"], 1);
+            assert_eq!(data["summary"]["vacuum"]["placed_count"], 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_ids_keep_their_own_geometry_and_rotation_after_an_oversized_row() {
+    let app = app_for_test();
+    for mode in ["nested", "guillotine", "vacuum_table"] {
+        let mut body = repeated_id_request(mode, "min_film");
+        body["items"] = serde_json::json!([
+            {"id":"A","width_mm":1250,"height_mm":80,"qty":2,"rotation":"forbid","pattern_direction":"none"},
+            {"id":"B","width_mm":50,"height_mm":120,"qty":1,"rotation":"forbid","pattern_direction":"none"},
+            {"id":"A","width_mm":260,"height_mm":170,"qty":2,"rotation":"allow_90","pattern_direction":"none"},
+            {"id":"A","width_mm":480,"height_mm":200,"qty":1,"rotation":"allow_90","pattern_direction":"along_width"}
+        ]);
+        let (status, data) = post_json(&app, "/v1/optimize", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{data}");
+        let missing = data["unplaced_items"].as_array().unwrap();
+        assert_eq!(missing.len(), 2);
+        for (i, p) in missing.iter().enumerate() {
+            assert_eq!(p["reason"], "oversized");
+            assert_eq!(p["item_id"], "A");
+            assert_eq!(p["instance"], i + 1);
+        }
+        let mut ids = Vec::new();
+        for p in data["solutions"][0]["placements"].as_array().unwrap() {
+            let k = p["instance"].as_u64().unwrap();
+            let id = p["item_id"].as_str().unwrap();
+            let rotated = p["rotated"].as_bool().unwrap();
+            let (mut w, mut h) = match (id, k) {
+                ("B", 1) => (50., 120.),
+                ("A", 3 | 4) => (260., 170.),
+                ("A", 5) => {
+                    assert!(!rotated);
+                    assert_eq!(p["pattern_direction"], "along_width");
+                    (480., 200.)
+                }
+                _ => panic!("unexpected placement {p}"),
+            };
+            if rotated {
+                std::mem::swap(&mut w, &mut h);
+            }
+            assert_eq!(p["width_mm"].as_f64(), Some(w));
+            assert_eq!(p["height_mm"].as_f64(), Some(h));
+            ids.push((id, k));
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [("A", 3), ("A", 4), ("A", 5), ("B", 1)]);
+    }
+}
+
+#[test]
+fn validation_checks_the_total_before_assigning_copy_numbers() {
+    let mut body = repeated_id_request("nested", "");
+    body["items"][0]["qty"] = u32::MAX.into();
+    let req = serde_json::from_value(body).unwrap();
+    let limits = crate::validation::ValidationLimits {
+        max_instances: 5000,
+        max_stock_types: 50,
+    };
+    let err = crate::validation::validate_request(&req, &limits).unwrap_err();
+    assert_eq!(err.error_code, "CONSTRAINT_ERROR");
+    assert_eq!(
+        err.details.unwrap()["total_instances"],
+        u64::from(u32::MAX) + 2
+    );
+}
+
+#[tokio::test]
+async fn mixed_retry_keeps_the_requested_material_objective() {
+    let app = app_for_test();
+    for mode in ["nested", "guillotine"] {
+        for (objective, sheets, waste) in
+            [("min_waste", 2, 400_000.), ("min_sheets", 1, 1_400_000.)]
+        {
+            let body = serde_json::json!({
+                "units":"mm",
+                "params":{
+                    "layout_mode":mode,"kerf_mm":0,"spacing_mm":0,
+                    "trim_mm":{"left":0,"right":0,"top":0,"bottom":0},
+                    "seed":12,"objective":objective,"engine":"heuristic","retry_strategy":"smart",
+                    "ga_profile":"fast","ga_override":{"epochs":1},"restarts":1,
+                    "time_limit_ms":500,"max_retry_attempts":2,"include_svg":false
+                },
+                "stock":[{"id":"small","width_mm":1000,"height_mm":1000},
+                         {"id":"large","width_mm":3000,"height_mm":1000}],
+                "items":[{"id":"p","width_mm":800,"height_mm":1000,"qty":2,
+                          "rotation":"forbid","pattern_direction":"none"}]
+            });
+            let (status, json) = post_json(&app, "/v1/optimize", &body.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["summary"]["used_stock_count"], sheets, "{json}");
+            assert_eq!(json["summary"]["total_waste_area_mm2"], waste);
+            assert!(json.get("unplaced_items").is_none());
+            assert_eq!(
+                json["solutions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["placements"].as_array().unwrap().len())
+                    .sum::<usize>(),
+                2
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_rows_do_not_disable_packing_or_shift_instances() {
+    let app = app_for_test();
+    for algorithm in ["standard", "min_film"] {
+        for split in [true, false] {
+            let mut rows = vec![
+                serde_json::json!({
+                    "id":"a","width_mm":2000,"height_mm":2000,"qty":if split {1} else {511},
+                    "rotation":"forbid","pattern_direction":"none"
+                });
+                if split { 511 } else { 1 }
+            ];
+            for (id, w, h) in [("a", 600, 400), ("b", 400, 600)] {
+                rows.push(serde_json::json!({
+                    "id":id,"width_mm":w,"height_mm":h,"qty":2,
+                    "rotation":"forbid","pattern_direction":"none"
+                }));
+            }
+            let body = serde_json::json!({
+                "units":"mm",
+                "stock":[{"id":"table","width_mm":1050,"height_mm":1100,"qty":1}],
+                "items":rows,
+                "params":{
+                    "kerf_mm":50,"spacing_mm":0,"objective":"min_waste",
+                    "trim_mm":{"left":0,"right":0,"top":0,"bottom":0},
+                    "layout_mode":"vacuum_table","vacuum":{"direction":"width","algorithm":algorithm},
+                    "include_svg":false
+                }
+            });
+            let (status, json) = post_json(&app, "/v1/optimize", &body.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{status}");
+            assert_eq!(json["summary"]["used_stock_count"], 1);
+            let mut placed: Vec<_> = json["solutions"][0]["placements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    (
+                        p["item_id"].as_str().unwrap(),
+                        p["instance"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            placed.sort_unstable();
+            assert_eq!(placed, [("a", 512), ("a", 513), ("b", 1), ("b", 2)]);
+            let mut missed: Vec<_> = json["unplaced_items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    assert_eq!(p["item_id"], "a");
+                    p["instance"].as_u64().unwrap()
+                })
+                .collect();
+            missed.sort_unstable();
+            assert_eq!(missed, (1..=511).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_uses_each_small_stock_once_before_opening_a_larger_sheet() {
+    let app = app_for_test();
+    for mode in ["nested", "guillotine"] {
+        for objective in ["min_sheets", "min_waste"] {
+            let body = serde_json::json!({
+                "units":"mm",
+                "params":{
+                    "layout_mode":mode,"kerf_mm":2.5,"spacing_mm":0.5,
+                    "trim_mm":{"left":1.5,"right":8.5,"top":2,"bottom":2},
+                    "seed":7,"objective":objective,"engine":"heuristic","retry_strategy":"disabled",
+                    "include_svg":true
+                },
+                "stock":[{"id":"large","width_mm":1510,"height_mm":1004},
+                         {"id":"small","width_mm":1010,"height_mm":1004,"qty":1},
+                         {"id":"tight","width_mm":808,"height_mm":1004,"qty":3}],
+                "items":[{"id":"p","width_mm":800,"height_mm":997,"qty":3,
+                          "rotation":"forbid","pattern_direction":"none"}]
+            });
+            let (status, json) = post_json(&app, "/v1/optimize", &body.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert!(json.get("unplaced_items").is_none());
+            assert_eq!(json["summary"]["used_stock_count"], 3);
+            let mut ids = json["solutions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    (
+                        s["stock_id"].as_str().unwrap(),
+                        s["index"].as_u64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, [("large", 0), ("large", 1), ("small", 0)]);
+            assert_eq!(json["summary"]["total_waste_area_mm2"], 1_607_200.);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_recovery_measures_waste_and_keeps_the_sheet_limit() {
+    let app = app_for_test();
+    for mode in ["nested", "guillotine"] {
+        for objective in ["min_sheets", "min_waste"] {
+            for retry in ["disabled", "smart"] {
+                for (width, placed, waste) in [(1500, 1, 200_000.), (1600, 2, 0.)] {
+                    let body = serde_json::json!({
+                        "units":"mm",
+                        "params":{
+                            "layout_mode":mode,"kerf_mm":0,"spacing_mm":0,
+                            "trim_mm":{"left":0,"right":0,"top":0,"bottom":0},
+                            "seed":12,"objective":objective,"engine":"heuristic","retry_strategy":retry,
+                            "ga_profile":"fast","ga_override":{"epochs":1},"restarts":1,
+                            "time_limit_ms":500,"max_retry_attempts":2,"include_svg":true
+                        },
+                        "stock":[{"id":"small","width_mm":1000,"height_mm":1000,"qty":1},
+                                 {"id":"large","width_mm":width,"height_mm":1000}],
+                        "items":[{"id":"p","width_mm":800,"height_mm":1000,"qty":2,
+                                  "rotation":"forbid","pattern_direction":"none"}]
+                    });
+                    let (status, json) = post_json(&app, "/v1/optimize", &body.to_string()).await;
+                    assert_eq!(status, StatusCode::OK, "{json}");
+                    assert_eq!(
+                        json["summary"]["used_stock_count"], 1,
+                        "{objective} {retry} {width}"
+                    );
+                    assert_eq!(json["summary"]["total_waste_area_mm2"], waste);
+                    let sheet = &json["solutions"][0];
+                    assert_eq!(
+                        sheet["stock_id"],
+                        if placed == 2 { "large" } else { "small" }
+                    );
+                    assert_eq!(sheet["placements"].as_array().unwrap().len(), placed);
+                    if placed == 1 {
+                        assert_eq!(json["unplaced_items"][0]["reason"], "qty_limit");
+                        assert_ne!(
+                            json["unplaced_items"][0]["instance"],
+                            sheet["placements"][0]["instance"]
+                        );
+                    } else {
+                        assert!(json.get("unplaced_items").is_none());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_retry_compares_the_final_assignments() {
+    let app = app_for_test();
+    let mut baseline = None;
+    for retry in ["disabled", "smart"] {
+        let items: Vec<_> = [
+            (1035, 770, 1),
+            (585, 970, 2),
+            (1060, 425, 1),
+            (635, 975, 1),
+            (590, 835, 2),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (w, h, n))| {
+            serde_json::json!({
+                "id":format!("part{i}"),"width_mm":w,"height_mm":h,"qty":n,
+                "rotation":if i==0 {"forbid"}else{"allow_90"},
+                "pattern_direction":if i==0 {"along_width"}else{"none"}
+            })
+        })
+        .collect();
+        let body = serde_json::json!({
+            "units":"mm",
+            "params":{"layout_mode":"guillotine","kerf_mm":0,"spacing_mm":0,
+                      "trim_mm":{"left":0,"right":0,"top":0,"bottom":0},
+                      "seed":2980254,"objective":"min_waste","engine":"heuristic",
+                      "cut_quality":"fast","include_svg":false,"time_limit_ms":800,
+                      "restarts":1,"retry_strategy":retry,"max_retry_attempts":3},
+            "stock":[{"id":"sheet","width_mm":1200,"height_mm":2400},
+                     {"id":"larger","width_mm":1800,"height_mm":2750}],
+            "items":items
+        });
+        let (status, json) = post_json(&app, "/v1/optimize", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(json.get("unplaced_items").is_none());
+        let waste = json["summary"]["total_waste_area_mm2"].as_f64().unwrap();
+        if let Some(first) = baseline {
+            assert!(waste <= first);
+            assert!(json["summary"]["retry"]["attempts"].as_u64().unwrap() > 1);
+        } else {
+            baseline = Some(waste);
+        }
+    }
 }

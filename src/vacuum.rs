@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use cut_optimizer_2d::{CutPiece, Optimizer, PatternDirection as CutPatternDirection, StockPiece};
 
 use crate::models::{
-    OptimizeRequest, PatternDirection, Placement, Rotation, Solution, UnplacedItem,
-    VacuumDirection, VacuumTelemetry, VacuumUsedBbox,
+    OptimizeRequest, PatternDirection, Placement, Rotation, Solution, Trim, UnplacedItem,
+    VacuumAlgorithm, VacuumDirection, VacuumTelemetry, VacuumUsedBbox,
 };
 
 const EPS: f64 = 1.0e-7;
@@ -20,6 +20,15 @@ const MAX_NESTED_WIDTH_FIRST_PARTS: usize = 256;
 const VACUUM_SCALE: f64 = 1000.0;
 const MAX_LEGACY_FIT_CHECKS: usize = 25_000_000;
 const MAX_HOMOGENEOUS_COMBINATIONS: usize = 25_000_000;
+// Film is pulled from the start of the long stock side; the bath has marks at
+// these distances, so a sheet ending before a mark consumes one metre less.
+const VACUUM_FILM_MARKS_MM: [f64; 2] = [800.0, 1800.0];
+// Same tolerance as ERP's bath film zones, so both sides count the same marks.
+const VACUUM_FILM_MARK_EPS: f64 = 1.0e-6;
+const MAX_MIN_FILM_PARTS: usize = 256;
+const MIN_FILM_ORDERS: usize = 4_000;
+const MIN_FILM_PROBES: usize = 40_000_000;
+const MIN_FILM_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
 pub(crate) struct VacuumLayoutResult {
     pub solutions: Vec<Solution>,
@@ -214,49 +223,165 @@ pub(crate) fn run_vacuum_layout(req: &OptimizeRequest) -> Result<VacuumLayoutRes
                 max_sheets,
             )
         })
-        .flatten()
-        .filter(|nested| nested_plan_is_better(nested, &row_plan, chosen_direction, gap_mm));
+        .flatten();
+    let nested_wins = nested_plan
+        .as_ref()
+        .is_some_and(|nested| nested_plan_is_better(nested, &row_plan, chosen_direction, gap_mm));
+    let row_placement_plan = |row_plan: VacuumPlan| VacuumPlacementPlan {
+        strategy: row_plan.strategy,
+        loads: row_plan
+            .loads
+            .iter()
+            .map(|rows| {
+                rows_to_placements(rows, chosen_direction, usable_width, usable_height, gap_mm)
+            })
+            .collect(),
+        remaining: row_plan.remaining,
+    };
 
-    let (strategy, remaining, placement_loads) = match nested_plan {
-        Some(nested) => (nested.strategy, nested.remaining, nested.loads),
-        None => {
-            let loads = row_plan
-                .loads
-                .iter()
-                .map(|rows| {
-                    rows_to_placements(rows, chosen_direction, usable_width, usable_height, gap_mm)
+    let algorithm = req
+        .params
+        .vacuum
+        .as_ref()
+        .and_then(|vacuum| vacuum.algorithm)
+        .unwrap_or_default();
+    let as_sheets = |loads: Vec<Vec<Placement>>| {
+        loads
+            .into_iter()
+            .enumerate()
+            .map(|(sheet_index, placements)| Solution {
+                stock_id: stock.id.clone(),
+                index: sheet_index as u32,
+                width_mm: stock.width_mm,
+                height_mm: stock.height_mm,
+                trim_mm: trim,
+                placements,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let leftovers = |load_count: usize, parts: Vec<VacuumPart>| {
+        let at_limit = matches!(stock.qty, Some(qty) if qty > 0 && load_count >= qty as usize);
+        let reason = if at_limit { "qty_limit" } else { "no_space" };
+        parts.into_iter().map(move |part| UnplacedItem {
+            item_id: part.item_id,
+            instance: part.instance,
+            width_mm: part.width_mm,
+            height_mm: part.height_mm,
+            reason: reason.to_string(),
+        })
+    };
+
+    let chosen = match (algorithm, nested_plan) {
+        (VacuumAlgorithm::Standard, Some(nested)) if nested_wins => nested,
+        (VacuumAlgorithm::Standard, _) => row_placement_plan(row_plan),
+        (VacuumAlgorithm::MinFilm, nested_plan) => {
+            // The standard pick stays the incumbent: an alternative replaces it
+            // only when it is strictly better by sheets and film, so the film
+            // algorithm never uses more sheets than the standard one.
+            let film = FilmMeter::new(stock.width_mm, stock.height_mm, trim);
+            let (mut chosen, other) = match nested_plan {
+                Some(nested) if nested_wins => (nested, Some(row_placement_plan(row_plan))),
+                nested => (row_placement_plan(row_plan), nested),
+            };
+            // Run the same final pass as Standard, including recovery of
+            // pending copies. A complete standard plan must participate even
+            // if the row planner initially exceeded the available stock.
+            let standard = if min_film_search_enabled(remaining.len()) {
+                let mut request = req.clone();
+                if let Some(v) = request.params.vacuum.as_mut() {
+                    v.algorithm = Some(VacuumAlgorithm::Standard);
+                }
+                let missing =
+                    leftovers(chosen.loads.len(), chosen.remaining.clone()).collect::<Vec<_>>();
+                crate::packing::finish(
+                    &request,
+                    &as_sheets(chosen.loads.clone()),
+                    Some(chosen_direction),
+                    &missing,
+                )
+                .map(|refined| {
+                    let mut pending = chosen.remaining.clone();
+                    pending.retain(|p| {
+                        !refined
+                            .iter()
+                            .flat_map(|s| &s.placements)
+                            .any(|a| a.item_id == p.item_id && a.instance == p.instance)
+                    });
+                    VacuumPlacementPlan {
+                        loads: refined.into_iter().map(|s| s.placements).collect(),
+                        remaining: pending,
+                        strategy: "width_first_nested",
+                    }
                 })
-                .collect();
-            (row_plan.strategy, row_plan.remaining, loads)
+            } else {
+                None
+            };
+            let search = min_film_search_enabled(remaining.len())
+                .then(|| {
+                    build_min_film_plan(
+                        &remaining,
+                        chosen_direction,
+                        usable_width,
+                        usable_height,
+                        gap_mm,
+                        max_sheets,
+                        &film,
+                    )
+                })
+                .flatten();
+            for alternative in other.into_iter().chain(search) {
+                if film_plan_is_better(&alternative, &chosen, &film) {
+                    chosen = alternative;
+                }
+            }
+            if let Some(mut plan) = standard {
+                // In a stock shortage, different partial picks may cover
+                // different copies. Never displace a copy already selected
+                // by the original film planner just to change the bill.
+                let retains_pick = plan.remaining.iter().all(|p| {
+                    chosen
+                        .remaining
+                        .iter()
+                        .any(|q| p.item_id == q.item_id && p.instance == q.instance)
+                });
+                if retains_pick && film_plan_is_better(&plan, &chosen, &film) {
+                    for load in &mut plan.loads {
+                        sort_nested_placements(load, chosen_direction);
+                    }
+                    chosen = plan;
+                }
+            }
+            chosen
         }
     };
-    let solutions = placement_loads
-        .into_iter()
-        .enumerate()
-        .map(|(sheet_index, placements)| Solution {
-            stock_id: stock.id.clone(),
-            index: sheet_index as u32,
-            width_mm: stock.width_mm,
-            height_mm: stock.height_mm,
-            trim_mm: trim,
-            placements,
-        })
-        .collect::<Vec<_>>();
+    let (strategy, remaining, placement_loads) = (chosen.strategy, chosen.remaining, chosen.loads);
+    let solutions = as_sheets(placement_loads);
+    unplaced_items.extend(leftovers(solutions.len(), remaining));
 
-    let sheet_limit_reached =
-        matches!(stock.qty, Some(qty) if qty > 0 && solutions.len() as u32 >= qty);
-    let leftover_reason = if sheet_limit_reached {
-        "qty_limit"
-    } else {
-        "no_space"
-    };
-    unplaced_items.extend(remaining.into_iter().map(|part| UnplacedItem {
-        item_id: part.item_id,
-        instance: part.instance,
-        width_mm: part.width_mm,
-        height_mm: part.height_mm,
-        reason: leftover_reason.to_string(),
-    }));
+    let (strategy, solutions) =
+        match crate::packing::finish(req, &solutions, Some(chosen_direction), &unplaced_items) {
+            Some(mut refined) => {
+                let missing = unplaced_items.len();
+                crate::packing::remove_recovered(&mut unplaced_items, &refined);
+                for sheet in &mut refined {
+                    sort_nested_placements(&mut sheet.placements, chosen_direction);
+                }
+                let method = if algorithm == VacuumAlgorithm::MinFilm {
+                    "min_film_search"
+                } else if requested_direction != VacuumDirection::Optimal
+                    && solutions.len() == refined.len()
+                    && unplaced_items.len() == missing
+                {
+                    // Only the order inside and between complete rows changed.
+                    strategy
+                } else {
+                    "width_first_nested"
+                };
+                (method, refined)
+            }
+            None => (strategy, solutions),
+        };
 
     let telemetry = vacuum_telemetry(
         &solutions,
@@ -300,6 +425,9 @@ fn build_legacy_plan(
     let mut budget = VacuumSearchBudget::legacy();
 
     for _ in 0..max_sheets {
+        if crate::admission::cancelled() {
+            return None;
+        }
         if remaining.is_empty() {
             break;
         }
@@ -354,6 +482,9 @@ fn build_width_first_plan(
     let mut rows = Vec::new();
 
     while !remaining.is_empty() {
+        if crate::admission::cancelled() {
+            return None;
+        }
         let row = best_width_first_row(
             &remaining,
             axis,
@@ -401,6 +532,9 @@ fn build_nested_width_first_plan(
     }
     let (primary_span, cross_span) = axis_spans(axis, usable_width, usable_height);
     let mut optimizer = Optimizer::new();
+    if let Some(stop) = crate::admission::signal() {
+        optimizer.set_ga_cancellation(stop);
+    }
     optimizer
         .set_random_seed(1)
         .set_cut_width(vacuum_to_units(gap_mm)?)
@@ -423,8 +557,8 @@ fn build_nested_width_first_plan(
     }
 
     let mut best: Option<VacuumPlacementPlan> = None;
-    for solution in optimizer.build_nested_heuristic() {
-        let mut seen = HashSet::new();
+    for solution in optimizer.build_nested_placements() {
+        let mut seen = vec![false; parts.len()];
         let mut valid = true;
         let mut sheets = Vec::new();
         for stock in solution.stock_pieces {
@@ -439,7 +573,7 @@ fn build_nested_width_first_plan(
                     valid = false;
                     break;
                 };
-                if !seen.insert(index) {
+                if std::mem::replace(&mut seen[index], true) {
                     valid = false;
                     break;
                 }
@@ -472,15 +606,17 @@ fn build_nested_width_first_plan(
         });
         sheets.truncate(max_sheets as usize);
 
-        let placed_indices = sheets
-            .iter()
-            .flat_map(|(_, indices)| indices.iter().copied())
-            .collect::<HashSet<_>>();
+        seen.fill(false);
+        for (_, indices) in &sheets {
+            for &id in indices {
+                seen[id] = true;
+            }
+        }
         let remaining = parts
             .iter()
-            .enumerate()
-            .filter(|(index, _)| !placed_indices.contains(index))
-            .map(|(_, part)| part.clone())
+            .zip(seen)
+            .filter(|(_, placed)| !placed)
+            .map(|(part, _)| part.clone())
             .collect();
         let candidate = VacuumPlacementPlan {
             strategy: "width_first_nested",
@@ -553,23 +689,7 @@ fn placement_load_is_valid(
     usable_height: f64,
     gap_mm: f64,
 ) -> bool {
-    if placements.iter().any(|placement| {
-        placement.x_mm < -EPS
-            || placement.y_mm < -EPS
-            || placement.x_mm + placement.width_mm > usable_width + EPS
-            || placement.y_mm + placement.height_mm > usable_height + EPS
-    }) {
-        return false;
-    }
-    for (index, placement) in placements.iter().enumerate() {
-        if placements[index + 1..]
-            .iter()
-            .any(|other| rect_clearance(placement, other) + EPS < gap_mm)
-        {
-            return false;
-        }
-    }
-    true
+    crate::packing::valid_load(placements, usable_width, usable_height, gap_mm)
 }
 
 fn placement_plan_is_better(
@@ -619,6 +739,503 @@ fn nested_plan_is_better(
         return nested_feed < row_feed;
     }
     placement_plan_primary_fill(nested, axis) > plan_primary_fill(rows, gap_mm) + EPS
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FilmMeter {
+    long_is_y: bool,
+    origin_mm: f64,
+}
+
+impl FilmMeter {
+    pub(crate) fn new(stock_width: f64, stock_height: f64, trim: Trim) -> Self {
+        let long_is_y = stock_height >= stock_width;
+        Self {
+            long_is_y,
+            origin_mm: if long_is_y { trim.top } else { trim.left },
+        }
+    }
+
+    fn load_end(&self, placements: &[Placement]) -> f64 {
+        placements
+            .iter()
+            .map(|placement| {
+                if self.long_is_y {
+                    placement.y_mm + placement.height_mm
+                } else {
+                    placement.x_mm + placement.width_mm
+                }
+            })
+            .fold(0.0, f64::max)
+    }
+
+    pub(crate) fn lengths_before_marks(&self) -> [f64; 2] {
+        VACUUM_FILM_MARKS_MM.map(|mark| (mark - self.origin_mm).max(0.0))
+    }
+
+    pub(crate) fn marks_passed(&self, end_mm: f64) -> usize {
+        VACUUM_FILM_MARKS_MM
+            .iter()
+            .filter(|&&mark| self.origin_mm + end_mm > mark + VACUUM_FILM_MARK_EPS)
+            .count()
+    }
+}
+
+/// (placed parts, sheets, film marks passed, occupied length along the film).
+type FilmScore = (usize, usize, usize, f64);
+
+fn film_score(loads: &[Vec<Placement>], film: &FilmMeter) -> FilmScore {
+    let mut placed = 0;
+    let mut sheets = 0;
+    let mut marks = 0;
+    let mut length = 0.0;
+    for load in loads.iter().filter(|load| !load.is_empty()) {
+        let end = film.load_end(load);
+        placed += load.len();
+        sheets += 1;
+        marks += film.marks_passed(end);
+        length += end;
+    }
+    (placed, sheets, marks, length)
+}
+
+fn film_score_is_better(candidate: FilmScore, current: FilmScore) -> bool {
+    if candidate.0 != current.0 {
+        return candidate.0 > current.0;
+    }
+    if candidate.1 != current.1 {
+        return candidate.1 < current.1;
+    }
+    if candidate.2 != current.2 {
+        return candidate.2 < current.2;
+    }
+    candidate.3 + 1.0e-6 < current.3
+}
+
+fn film_plan_is_better(
+    candidate: &VacuumPlacementPlan,
+    current: &VacuumPlacementPlan,
+    film: &FilmMeter,
+) -> bool {
+    film_score_is_better(
+        film_score(&candidate.loads, film),
+        film_score(&current.loads, film),
+    )
+}
+
+fn min_film_search_enabled(part_count: usize) -> bool {
+    part_count <= MAX_MIN_FILM_PARTS
+}
+
+/// A part in film coordinates: `along` runs with the film (long stock side),
+/// `across` spans the table width.
+#[derive(Clone, Copy)]
+struct FilmRect {
+    along: f64,
+    across: f64,
+    along_size: f64,
+    across_size: f64,
+}
+
+#[derive(Clone)]
+struct FilmPacked {
+    part_index: usize,
+    rect: FilmRect,
+    rotated: bool,
+}
+
+/// Usable span of one table in film coordinates.
+#[derive(Clone, Copy)]
+struct FilmTable {
+    along: f64,
+    across: f64,
+    gap_mm: f64,
+}
+
+/// Both orientations have the same possible origins. Sort the edges
+/// once per sheet and keep the scratch buffers for the next part.
+#[derive(Default)]
+struct FilmSites {
+    alongs: Vec<f64>,
+    acrosses: Vec<f64>,
+}
+
+impl FilmSites {
+    fn reset(&mut self, sheet: &[FilmPacked], gap_mm: f64) {
+        let (alongs, acrosses) = (&mut self.alongs, &mut self.acrosses);
+        alongs.clear();
+        acrosses.clear();
+        alongs.push(0.0);
+        acrosses.push(0.0);
+        for packed in sheet {
+            alongs.push(packed.rect.along + packed.rect.along_size + gap_mm);
+            acrosses.push(packed.rect.across + packed.rect.across_size + gap_mm);
+        }
+        alongs.sort_by(f64::total_cmp);
+        alongs.dedup_by(|a, b| (*a - *b).abs() <= EPS);
+        acrosses.sort_by(f64::total_cmp);
+        acrosses.dedup_by(|a, b| (*a - *b).abs() <= EPS);
+    }
+
+    /// Bottom-left position closest to the film start, or None when the part does
+    /// not fit or the probe budget is spent (the caller checks `probes`).
+    /// `probes` counts clearance checks against placed parts.
+    fn bottom_left(
+        &self,
+        sheet: &[FilmPacked],
+        along_size: f64,
+        across_size: f64,
+        table: FilmTable,
+        probes: &mut usize,
+    ) -> Option<(f64, f64)> {
+        let gap_mm = table.gap_mm;
+        for &along in &self.alongs {
+            if along + along_size > table.along + EPS {
+                break;
+            }
+            for &across in &self.acrosses {
+                if across + across_size > table.across + EPS {
+                    break;
+                }
+                if *probes + sheet.len() > MIN_FILM_PROBES {
+                    *probes = MIN_FILM_PROBES + 1;
+                    return None;
+                }
+                *probes += sheet.len();
+                let clear = sheet.iter().all(|packed| {
+                    let other = packed.rect;
+                    along + along_size + gap_mm <= other.along + EPS
+                        || other.along + other.along_size + gap_mm <= along + EPS
+                        || across + across_size + gap_mm <= other.across + EPS
+                        || other.across + other.across_size + gap_mm <= across + EPS
+                });
+                if clear {
+                    return Some((along, across));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct FilmPage {
+    parts: Vec<FilmPacked>,
+    sites: FilmSites,
+    sites_current: bool,
+}
+
+#[derive(Default)]
+struct FilmWorkspace {
+    pages: Vec<FilmPage>,
+    unplaced: Vec<usize>,
+    probes: usize,
+    complete_in: Option<usize>,
+}
+
+/// Pack in order at the first available bottom-left site. Reuse the
+/// allocation for each sheet across trials. None means the probe limit
+/// was reached or this order already lost to a complete packing.
+fn pack_film_order(
+    parts: &[VacuumPart],
+    order: &[usize],
+    film: &FilmMeter,
+    table: FilmTable,
+    max_sheets: u32,
+    work: &mut FilmWorkspace,
+) -> Option<FilmScore> {
+    work.unplaced.clear();
+    let mut active = 0;
+    let limit = work.complete_in.unwrap_or(max_sheets as usize);
+    for &part_index in order {
+        let part = &parts[part_index];
+        let rotate = part.can_rotate && !nearly_eq(part.width_mm, part.height_mm);
+        let mut placed = false;
+        // The extra slot is a fresh sheet if inventory still permits it.
+        let candidates = (active + 1).min(limit);
+        for sheet_index in 0..candidates {
+            if sheet_index == active {
+                if active == work.pages.len() {
+                    work.pages.push(FilmPage::default());
+                }
+                work.pages[active].parts.clear();
+                work.pages[active].sites_current = false;
+                active += 1;
+            }
+            let page = &mut work.pages[sheet_index];
+            let mut best: Option<(FilmRect, bool)> = None;
+            // Many consecutive pieces retry the same nearly full
+            // sheets. Only a successful placement changes their sites.
+            if !page.sites_current {
+                page.sites.reset(&page.parts, table.gap_mm);
+                page.sites_current = true;
+            }
+            for rotated in [false, true] {
+                if rotated && !rotate {
+                    continue;
+                }
+                let (width_mm, height_mm) = oriented_size(part, rotated);
+                let (along_size, across_size) = if film.long_is_y {
+                    (height_mm, width_mm)
+                } else {
+                    (width_mm, height_mm)
+                };
+                let Some((along, across)) = page.sites.bottom_left(
+                    &page.parts,
+                    along_size,
+                    across_size,
+                    table,
+                    &mut work.probes,
+                ) else {
+                    if work.probes > MIN_FILM_PROBES {
+                        return None;
+                    }
+                    continue;
+                };
+                let rect = FilmRect {
+                    along,
+                    across,
+                    along_size,
+                    across_size,
+                };
+                let better = best.is_none_or(|(current, _)| {
+                    (rect.along + rect.along_size, rect.across)
+                        < (current.along + current.along_size, current.across)
+                });
+                if better {
+                    best = Some((rect, rotated));
+                }
+            }
+            if let Some((rect, rotated)) = best {
+                page.sites_current = false;
+                page.parts.push(FilmPacked {
+                    part_index,
+                    rect,
+                    rotated,
+                });
+                placed = true;
+                break;
+            }
+            if page.parts.is_empty() {
+                active -= 1;
+                break;
+            }
+        }
+        if !placed {
+            if work.complete_in.is_some() {
+                return None;
+            }
+            work.unplaced.push(part_index);
+        }
+    }
+    Some(film_packed_score(&work.pages[..active], film))
+}
+
+fn film_packed_score(sheets: &[FilmPage], film: &FilmMeter) -> FilmScore {
+    let mut placed = 0;
+    let mut marks = 0;
+    let mut length = 0.0;
+    for sheet in sheets {
+        let end = sheet
+            .parts
+            .iter()
+            .map(|packed| packed.rect.along + packed.rect.along_size)
+            .fold(0.0, f64::max);
+        placed += sheet.parts.len();
+        marks += film.marks_passed(end);
+        length += end;
+    }
+    (placed, sheets.len(), marks, length)
+}
+
+/// Deterministic xorshift64*, enough to shuffle part orders reproducibly.
+struct FilmRng(u64);
+
+impl FilmRng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next() % bound as u64) as usize
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+}
+
+fn build_min_film_plan(
+    parts: &[VacuumPart],
+    axis: VacuumDirection,
+    usable_width: f64,
+    usable_height: f64,
+    gap_mm: f64,
+    max_sheets: u32,
+    film: &FilmMeter,
+) -> Option<VacuumPlacementPlan> {
+    if parts.is_empty() {
+        return None;
+    }
+    let along_size = |part: &VacuumPart| {
+        if film.long_is_y {
+            part.height_mm
+        } else {
+            part.width_mm
+        }
+    };
+    let across_size = |part: &VacuumPart| {
+        if film.long_is_y {
+            part.width_mm
+        } else {
+            part.height_mm
+        }
+    };
+    let by_key = |key: &dyn Fn(&VacuumPart) -> f64| {
+        let mut order = (0..parts.len()).collect::<Vec<_>>();
+        order.sort_by(|&a, &b| key(&parts[b]).total_cmp(&key(&parts[a])).then(a.cmp(&b)));
+        order
+    };
+    let seeded_orders = [
+        by_key(&|part| along_size(part)),
+        by_key(&|part| part.width_mm * part.height_mm),
+        by_key(&|part| across_size(part)),
+        by_key(&|part| part.width_mm.max(part.height_mm)),
+    ];
+
+    // Equal pieces are interchangeable for the film score. Avoid running
+    // the same order thousands of times on small or homogeneous batches.
+    let mut shapes = Vec::new();
+    let mut copies = Vec::new();
+    let mut ids = Vec::new();
+    let mut permutations = 1usize;
+    for (i, p) in parts.iter().enumerate() {
+        let shape = (p.width_mm, p.height_mm, p.can_rotate);
+        let id = shapes.iter().position(|&s| s == shape).unwrap_or_else(|| {
+            shapes.push(shape);
+            copies.push(0);
+            shapes.len() - 1
+        });
+        copies[id] += 1;
+        ids.push(id as u8);
+        permutations = permutations * (i + 1) / copies[id];
+        if permutations >= MIN_FILM_ORDERS {
+            break;
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut rng = FilmRng(MIN_FILM_SEED);
+    let table = FilmTable {
+        along: if film.long_is_y {
+            usable_height
+        } else {
+            usable_width
+        },
+        across: if film.long_is_y {
+            usable_width
+        } else {
+            usable_height
+        },
+        gap_mm,
+    };
+    let mut work = FilmWorkspace::default();
+    let mut best: Option<FilmScore> = None;
+    let mut sheets = Vec::new();
+    let mut unplaced = Vec::new();
+    let mut order = Vec::with_capacity(parts.len());
+    let mut jitter = Vec::with_capacity(parts.len());
+    for attempt in 0..MIN_FILM_ORDERS {
+        if crate::admission::cancelled() {
+            return None;
+        }
+        order.clear();
+        if let Some(seed) = seeded_orders.get(attempt) {
+            order.extend_from_slice(seed);
+        } else if attempt % 3 == 0 {
+            jitter.clear();
+            jitter.extend(
+                parts
+                    .iter()
+                    .map(|p| along_size(p) * (0.7 + 0.6 * rng.unit())),
+            );
+            order.extend(0..parts.len());
+            order.sort_unstable_by(|&a, &b| jitter[b].total_cmp(&jitter[a]).then(a.cmp(&b)));
+        } else {
+            order.extend(0..parts.len());
+            for index in (1..order.len()).rev() {
+                order.swap(index, rng.below(index + 1));
+            }
+        }
+        if permutations < MIN_FILM_ORDERS {
+            if visited.len() == permutations {
+                break;
+            }
+            if !visited.insert(order.iter().map(|&i| ids[i]).collect::<Vec<_>>()) {
+                continue;
+            }
+        }
+        let Some(score) = pack_film_order(parts, &order, film, table, max_sheets, &mut work) else {
+            if work.probes > MIN_FILM_PROBES {
+                break;
+            }
+            continue;
+        };
+        if best.is_none_or(|old| film_score_is_better(score, old)) {
+            best = Some(score);
+            if score.0 == parts.len() {
+                work.complete_in = Some(score.1);
+            }
+            sheets = work.pages[..score.1]
+                .iter()
+                .map(|p| p.parts.clone())
+                .collect();
+            unplaced.clone_from(&work.unplaced);
+        }
+    }
+    best?;
+    let loads = sheets
+        .into_iter()
+        .map(|sheet| {
+            let mut placements = sheet
+                .into_iter()
+                .map(|packed| {
+                    let part = &parts[packed.part_index];
+                    let rect = packed.rect;
+                    let (x_mm, y_mm, width_mm, height_mm) = if film.long_is_y {
+                        (rect.across, rect.along, rect.across_size, rect.along_size)
+                    } else {
+                        (rect.along, rect.across, rect.along_size, rect.across_size)
+                    };
+                    Placement {
+                        item_id: part.item_id.clone(),
+                        instance: part.instance,
+                        x_mm,
+                        y_mm,
+                        width_mm,
+                        height_mm,
+                        rotated: packed.rotated,
+                        pattern_direction: part.pattern_direction,
+                    }
+                })
+                .collect::<Vec<_>>();
+            sort_nested_placements(&mut placements, axis);
+            placements
+        })
+        .collect::<Vec<_>>();
+    if !loads
+        .iter()
+        .all(|load| placement_load_is_valid(load, usable_width, usable_height, gap_mm))
+    {
+        return None;
+    }
+    Some(VacuumPlacementPlan {
+        strategy: "min_film_search",
+        loads,
+        remaining: unplaced.into_iter().map(|index| parts[index].clone()).collect(),
+    })
 }
 
 fn placement_plan_placed_count(plan: &VacuumPlacementPlan) -> usize {
@@ -691,6 +1308,9 @@ fn best_width_first_row(
     let mut best: Option<VacuumRow> = None;
 
     for seed_idx in seed_indices {
+        if crate::admission::cancelled() {
+            return None;
+        }
         for rotated in [false, true] {
             let seed = &parts[seed_idx];
             if rotated && !seed.can_rotate {
@@ -748,7 +1368,10 @@ fn build_width_first_row_from_seed(
         }],
     };
     let mut primary_used = primary_size(axis, width_mm, height_mm);
-    let mut selected = HashSet::from([seed.seq]);
+    // This row holds the parts slice fixed. Indexing it directly avoids
+    // hashing a sequence number at every two-part lookahead probe.
+    let mut selected = vec![false; parts.len()];
+    selected[seed_idx] = true;
 
     loop {
         let primary_remaining = primary_span - primary_used - gap_mm;
@@ -764,11 +1387,11 @@ fn build_width_first_row_from_seed(
             gap_mm,
             budget,
         )?;
-        let Some(row_part) = next else {
+        let Some((index, row_part)) = next else {
             break;
         };
         primary_used += gap_mm + primary_size(axis, row_part.width_mm, row_part.height_mm);
-        selected.insert(row_part.part.seq);
+        selected[index] = true;
         row.parts.push(row_part);
     }
     Some(row)
@@ -776,19 +1399,19 @@ fn build_width_first_row_from_seed(
 
 fn best_width_first_next(
     parts: &[VacuumPart],
-    selected: &HashSet<usize>,
+    selected: &[bool],
     axis: VacuumDirection,
     primary_remaining: f64,
     row_cross_size: f64,
     gap_mm: f64,
     budget: &mut VacuumSearchBudget,
-) -> Option<Option<RowPart>> {
-    let mut best: Option<(RowPart, f64)> = None;
+) -> Option<Option<(usize, RowPart)>> {
+    let mut best: Option<(usize, RowPart, f64)> = None;
     for (idx, part) in parts.iter().enumerate() {
         if !budget.probe() {
             return None;
         }
-        if selected.contains(&part.seq) {
+        if selected[idx] {
             continue;
         }
         for rotated in [false, true] {
@@ -821,15 +1444,9 @@ fn best_width_first_next(
                 } else {
                     0.0
                 };
-            let candidate = RowPart {
-                part: part.clone(),
-                width_mm,
-                height_mm,
-                rotated,
-            };
             let replace = best
                 .as_ref()
-                .map(|(current, current_fill)| {
+                .map(|(_, current, current_fill)| {
                     projected_fill > *current_fill + EPS
                         || nearly_eq(projected_fill, *current_fill)
                             && (primary
@@ -846,16 +1463,22 @@ fn best_width_first_next(
                 })
                 .unwrap_or(true);
             if replace {
-                best = Some((candidate, projected_fill));
+                let candidate = RowPart {
+                    part: part.clone(),
+                    width_mm,
+                    height_mm,
+                    rotated,
+                };
+                best = Some((idx, candidate, projected_fill));
             }
         }
     }
-    Some(best.map(|(part, _)| part))
+    Some(best.map(|(idx, part, _)| (idx, part)))
 }
 
 fn best_lookahead_fill(
     parts: &[VacuumPart],
-    selected: &HashSet<usize>,
+    selected: &[bool],
     excluded_idx: usize,
     axis: VacuumDirection,
     primary_limit: f64,
@@ -867,7 +1490,7 @@ fn best_lookahead_fill(
         if !budget.probe() {
             return None;
         }
-        if idx == excluded_idx || selected.contains(&part.seq) {
+        if idx == excluded_idx || selected[idx] {
             continue;
         }
         for rotated in [false, true] {
@@ -1236,14 +1859,14 @@ fn collect_vacuum_parts(
     let mut unplaced = Vec::new();
     let mut seq = 0_usize;
 
-    for item in &req.items {
+    for (item, offset) in req.items_with_offsets() {
         let can_rotate =
             item.rotation == Rotation::Allow90 && item.pattern_direction == PatternDirection::None;
         for instance_idx in 0..item.qty {
             let part = VacuumPart {
                 seq,
                 item_id: item.id.clone(),
-                instance: instance_idx + 1,
+                instance: offset + instance_idx + 1,
                 width_mm: item.width_mm,
                 height_mm: item.height_mm,
                 can_rotate,
@@ -1256,7 +1879,7 @@ fn collect_vacuum_parts(
             } else {
                 unplaced.push(UnplacedItem {
                     item_id: item.id.clone(),
-                    instance: instance_idx + 1,
+                    instance: offset + instance_idx + 1,
                     width_mm: item.width_mm,
                     height_mm: item.height_mm,
                     reason: "oversized".to_string(),
@@ -2055,5 +2678,141 @@ mod budget_tests {
     fn nested_width_first_has_a_hard_part_count_boundary() {
         assert!(nested_width_first_enabled(256));
         assert!(!nested_width_first_enabled(257));
+        assert!(min_film_search_enabled(256));
+        assert!(!min_film_search_enabled(257));
+    }
+
+    #[test]
+    fn min_film_compares_the_complete_standard_pick_after_quota_recovery() {
+        // The row and original nested planners leave a copy pending here.
+        // Standard can recover it on the third load. The film planner
+        // must compare against that complete, shorter arrangement.
+        let sizes = [
+            (340, 720),
+            (890, 570),
+            (520, 965),
+            (460, 890),
+            (950, 980),
+            (1050, 900),
+            (720, 495),
+            (920, 430),
+            (1100, 195),
+            (920, 870),
+            (860, 675),
+            (810, 450),
+        ];
+        let items = sizes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (w, h))| {
+                serde_json::json!({
+                    "id":format!("part{i}"), "width_mm": w as f64 + 0.125,
+                    "height_mm": h as f64 + 0.25, "qty": 1 + i % 3,
+                    "rotation":"forbid","pattern_direction":"none"
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut req: OptimizeRequest = serde_json::from_value(serde_json::json!({
+            "units":"mm","params":{"layout_mode":"vacuum_table","objective":"min_sheets",
+                "kerf_mm":4.125, "spacing_mm":1.25, "vacuum":{"direction":"optimal"},
+                "trim_mm":{"left":5,"right":8,"top":7.25,"bottom":5.25}},
+            "stock":[{"id":"table","width_mm":2000,"height_mm":2400,"qty":3}],
+            "items":items
+        }))
+        .unwrap();
+        let meter = FilmMeter::new(2000.0, 2400.0, req.params.trim_mm);
+        let evaluate = |req: &OptimizeRequest| {
+            let plan = run_vacuum_layout(req).unwrap();
+            assert!(plan.unplaced_items.is_empty());
+            let loads = plan
+                .solutions
+                .into_iter()
+                .map(|s| s.placements)
+                .collect::<Vec<_>>();
+            let score = film_score(&loads, &meter);
+            assert_eq!(score.0, 24);
+            assert_eq!(score.1, 3);
+            score
+        };
+        let standard = evaluate(&req);
+        req.params.vacuum.as_mut().unwrap().algorithm = Some(VacuumAlgorithm::MinFilm);
+        let film = evaluate(&req);
+        assert!(!film_score_is_better(standard, film));
+    }
+
+    #[test]
+    fn min_film_packing_stops_at_the_probe_budget() {
+        let parts = (0..40)
+            .map(|seq| VacuumPart {
+                seq,
+                item_id: format!("p{seq}"),
+                instance: 1,
+                width_mm: 100.0,
+                height_mm: 100.0,
+                can_rotate: false,
+                pattern_direction: PatternDirection::None,
+            })
+            .collect::<Vec<_>>();
+        let order = (0..parts.len()).collect::<Vec<_>>();
+        let film = FilmMeter::new(
+            1050.0,
+            2800.0,
+            Trim {
+                left: 0.0,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            },
+        );
+        let wide = FilmTable {
+            along: 2800.0,
+            across: 1050.0,
+            gap_mm: 10.0,
+        };
+        let narrow = FilmTable {
+            along: 100.0,
+            across: 100.0,
+            gap_mm: 10.0,
+        };
+        let mut work = FilmWorkspace {
+            probes: MIN_FILM_PROBES - 5,
+            ..Default::default()
+        };
+        let packed = pack_film_order(&parts, &order, &film, wide, 40, &mut work);
+        assert!(packed.is_none());
+        assert!(work.probes <= MIN_FILM_PROBES + 1);
+        work.probes = 0;
+        let score = pack_film_order(&parts, &order, &film, wide, 40, &mut work)
+            .expect("a fresh budget packs 40 parts");
+        assert!(work.unplaced.is_empty());
+        assert_eq!((score.0, score.1), (40, 1));
+        assert!(work.probes < MIN_FILM_PROBES);
+        // A later order may reuse a page containing stale placements.
+        // On a two-part order only those two must contribute to the bill.
+        let small = pack_film_order(&parts, &order[..2], &film, wide, 40, &mut work).unwrap();
+        assert_eq!(small, (2, 1, 0, 100.0));
+
+        work.complete_in = Some(1);
+        assert!(pack_film_order(&parts, &order[..2], &film, narrow, 40, &mut work).is_none());
+        assert!(work.probes < MIN_FILM_PROBES);
+        work.complete_in = None;
+        let limited = pack_film_order(&parts, &order[..2], &film, narrow, 1, &mut work).unwrap();
+        assert_eq!(limited.0, 1);
+        assert_eq!(work.unplaced, [1]);
+    }
+
+    #[test]
+    fn film_meter_counts_marks_from_the_stock_edge() {
+        let trimmed = FilmMeter::new(1050.0, 2800.0, Trim { left: 5.0, right: 0.0, top: 20.0, bottom: 0.0 });
+        assert_eq!(trimmed.marks_passed(780.0), 0);
+        assert_eq!(trimmed.marks_passed(790.0), 1);
+        assert_eq!(trimmed.marks_passed(1790.0), 2);
+        let plain = FilmMeter::new(1050.0, 2800.0, Trim { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 });
+        assert_eq!(plain.marks_passed(800.0000005), 0);
+        assert_eq!(plain.marks_passed(800.00001), 1);
+        assert_eq!(plain.marks_passed(1800.0000005), 1);
+        let landscape = FilmMeter::new(2800.0, 1050.0, Trim { left: 20.0, right: 0.0, top: 0.0, bottom: 0.0 });
+        assert!(!landscape.long_is_y);
+        assert_eq!(landscape.marks_passed(790.0), 1);
     }
 }

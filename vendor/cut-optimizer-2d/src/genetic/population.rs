@@ -131,7 +131,12 @@ impl<T: Unit> Population<T> {
     /// An epoch that allows units to breed and mutate without harsh culling.
     /// It's important to sometimes allow 'weak' units to produce generations
     /// that might escape local peaks in certain dimensions.
-    fn epoch(&self, units: &mut Vec<LazyUnit<T>>, mut rng: StdRng) -> StdRng {
+    fn epoch(
+        &self,
+        units: &mut Vec<LazyUnit<T>>,
+        mut rng: StdRng,
+        stop: &impl Fn() -> bool,
+    ) -> Option<StdRng> {
         assert!(!units.is_empty());
 
         // breed_factor dicates how large a percentage of the population will be
@@ -152,6 +157,9 @@ impl<T: Unit> Population<T> {
         let surviving_parents = (breeders.len() as f64 * self.survival_factor).ceil() as usize;
 
         for i in 0..self.max_size - surviving_parents {
+            if stop() {
+                return None;
+            }
             let rs = rng.gen_range(0..breeders.len());
             units.push(LazyUnit::from(
                 breeders[i % breeders.len()]
@@ -163,11 +171,26 @@ impl<T: Unit> Population<T> {
         // Move our survivors into the new generation.
         units.append(&mut breeders.drain(0..surviving_parents).collect());
 
-        rng
+        Some(rng)
     }
 
     /// Runs a number of epochs.
     pub fn epochs<F>(&mut self, n_epochs: u32, progress_callback: &F) -> &mut Self
+    where
+        F: Fn(f64),
+    {
+        self.epochs_until(n_epochs, progress_callback, &|| false)
+            .expect("uninterrupted evolution")
+    }
+
+    /// On cancellation the population is discarded, including any
+    /// partially scored generation. Check both scoring and breeding.
+    pub(crate) fn epochs_until<F>(
+        &mut self,
+        n_epochs: u32,
+        progress_callback: &F,
+        stop: &impl Fn() -> bool,
+    ) -> Option<&mut Self>
     where
         F: Fn(f64),
     {
@@ -182,6 +205,9 @@ impl<T: Unit> Population<T> {
 
         for i in 0..=n_epochs {
             while let Some(mut unit) = active_stack.pop() {
+                if stop() {
+                    return None;
+                }
                 unit.fitness();
                 processed_stack.push(unit);
             }
@@ -204,10 +230,13 @@ impl<T: Unit> Population<T> {
             }
 
             if i != n_epochs {
-                rng = self.epoch(&mut active_stack, rng);
+                rng = self.epoch(&mut active_stack, rng, stop)?;
             }
 
             progress_callback(i as f64 / n_epochs as f64);
+            if stop() {
+                return None;
+            }
         }
 
         // Reverse the order of units such that the first unit is the
@@ -216,7 +245,7 @@ impl<T: Unit> Population<T> {
             self.units.push(unit.unit);
         }
 
-        self
+        Some(self)
     }
 
     //--------------------------------------------------------------------------

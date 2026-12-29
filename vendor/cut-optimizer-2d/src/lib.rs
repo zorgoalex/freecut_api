@@ -22,6 +22,8 @@ use rand::seq::SliceRandom;
 use std::borrow::Borrow;
 use std::cmp;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[cfg(feature = "serialize")]
 use serde::{Deserialize, Serialize};
@@ -292,42 +294,31 @@ impl Rect {
         cut_piece: &CutPieceWithId,
         prefer_rotated: bool,
     ) -> Fit {
-        let upright_fit = if cut_piece.pattern_direction == pattern_direction {
+        let upright = cut_piece.width <= self.width && cut_piece.length <= self.length;
+        let turned = cut_piece.can_rotate
+            && cut_piece.length <= self.width
+            && cut_piece.width <= self.length;
+        if !upright && !turned {
+            return Fit::None;
+        }
+        let can_turn = turned && cut_piece.pattern_direction.rotated() == pattern_direction;
+        if upright
+            && (!can_turn || !prefer_rotated)
+            && cut_piece.pattern_direction == pattern_direction
+        {
             if cut_piece.width == self.width && cut_piece.length == self.length {
-                Some(Fit::UprightExact)
-            } else if cut_piece.width <= self.width && cut_piece.length <= self.length {
-                Some(Fit::Upright)
+                Fit::UprightExact
             } else {
-                None
+                Fit::Upright
+            }
+        } else if can_turn {
+            if cut_piece.length == self.width && cut_piece.width == self.length {
+                Fit::RotatedExact
+            } else {
+                Fit::Rotated
             }
         } else {
-            None
-        };
-
-        let rotated_fit =
-            if cut_piece.can_rotate && cut_piece.pattern_direction.rotated() == pattern_direction {
-                if cut_piece.length == self.width && cut_piece.width == self.length {
-                    Some(Fit::RotatedExact)
-                } else if cut_piece.length <= self.width && cut_piece.width <= self.length {
-                    Some(Fit::Rotated)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-        match (upright_fit, rotated_fit) {
-            (Some(upright_fit), Some(rotated_fit)) => {
-                if prefer_rotated {
-                    rotated_fit
-                } else {
-                    upright_fit
-                }
-            }
-            (Some(upright_fit), None) => upright_fit,
-            (None, Some(rotated_fit)) => rotated_fit,
-            (None, None) => Fit::None,
+            Fit::None
         }
     }
 
@@ -445,64 +436,57 @@ fn ga_fill_penalty() -> f64 {
 /// Two rects are connected when their inflated bounding boxes touch
 /// (tolerance = blade_width, so kerf-adjacent waste zones merge).
 fn free_rect_connected_components(free_rects: &[Rect], blade_width: usize) -> (usize, u64) {
-    let n = free_rects.len();
-    if n == 0 {
-        return (0, 0);
+    // A component root is already a dense index. Accumulate its area
+    // directly while merging and keep small fitness evaluations on-stack.
+    struct Component {
+        parent: usize,
+        area: u64,
     }
-    // Union-Find with path compression.
-    let mut parent: Vec<usize> = (0..n).collect();
-    let mut rank: Vec<usize> = vec![0; n];
-
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
+    fn find(nodes: &mut [Component], mut i: usize) -> usize {
+        while nodes[i].parent != i {
+            nodes[i].parent = nodes[nodes[i].parent].parent;
+            i = nodes[i].parent;
         }
-        x
+        i
     }
-    fn union(parent: &mut [usize], rank: &mut [usize], a: usize, b: usize) {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra == rb {
-            return;
-        }
-        if rank[ra] < rank[rb] {
-            parent[ra] = rb;
-        } else if rank[ra] > rank[rb] {
-            parent[rb] = ra;
-        } else {
-            parent[rb] = ra;
-            rank[ra] += 1;
-        }
+    let mut count = free_rects.len();
+    let mut nodes = smallvec::SmallVec::<[Component; 16]>::with_capacity(count);
+    let mut largest = 0;
+    for (i, r) in free_rects.iter().enumerate() {
+        let area = r.width as u64 * r.length as u64;
+        nodes.push(Component { parent: i, area });
+        largest = largest.max(area);
     }
-
-    let tol = blade_width;
-    for i in 0..n {
-        let ri = &free_rects[i];
-        let x1i = ri.x + ri.width;
-        let y1i = ri.y + ri.length;
-        for j in (i + 1)..n {
-            let rj = &free_rects[j];
-            let x1j = rj.x + rj.width;
-            let y1j = rj.y + rj.length;
-            // Touch/overlap with tolerance.
-            if ri.x <= x1j + tol && x1i + tol >= rj.x && ri.y <= y1j + tol && y1i + tol >= rj.y {
-                union(&mut parent, &mut rank, i, j);
+    for (i, a) in free_rects.iter().enumerate() {
+        let right = a.x + a.width + blade_width;
+        let bottom = a.y + a.length + blade_width;
+        for (j, b) in free_rects.iter().enumerate().skip(i + 1) {
+            if b.x > right
+                || b.y > bottom
+                || a.x > b.x + b.width + blade_width
+                || a.y > b.y + b.length + blade_width
+            {
+                continue;
+            }
+            let mut left = find(&mut nodes, i);
+            let mut right = find(&mut nodes, j);
+            if left == right {
+                continue;
+            }
+            if nodes[left].area < nodes[right].area {
+                std::mem::swap(&mut left, &mut right);
+            }
+            nodes[right].parent = left;
+            let added = nodes[right].area;
+            nodes[left].area += added;
+            largest = largest.max(nodes[left].area);
+            count -= 1;
+            if count == 1 {
+                return (count, largest);
             }
         }
     }
-
-    // Count distinct roots and find the largest component area.
-    let mut root_area: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
-    for i in 0..n {
-        let root = find(&mut parent, i);
-        let r = &free_rects[i];
-        let area = r.width as u64 * r.length as u64;
-        *root_area.entry(root).or_insert(0) += area;
-    }
-    let n_components = root_area.len();
-    let largest_area = root_area.values().copied().max().unwrap_or(0);
-    (n_components, largest_area)
+    (count, largest)
 }
 
 
@@ -542,6 +526,21 @@ trait Bin {
     /// Returns the possible heuristics that can be passed to `insert_cut_piece_with_heuristic`.
     fn possible_heuristics() -> Vec<Self::Heuristic>;
 
+    fn prefers_rotation(heuristic: &Self::Heuristic) -> bool;
+
+    /// False only when even the best possible insertion cannot beat
+    /// the first candidate. Ties keep that candidate. Call after can_fit.
+    fn can_improve_fitness(&self, _piece: &CutPieceWithId, _best: f64) -> bool {
+        true
+    }
+
+    /// Whether either orientation fits. The preference only breaks ties.
+    fn can_fit(&self, piece: &CutPieceWithId) -> bool;
+
+    /// Convert without computing disjoint waste polygons for scoring passes
+    /// that only consume the cut-piece placements.
+    fn placements(self) -> ResultStockPiece;
+
     /// Inserts the `CutPieceWithId` into this `Bin` using the specified heuristic. Returns whether
     /// the insert succeeded.
     fn insert_cut_piece_with_heuristic(
@@ -562,15 +561,6 @@ trait Bin {
 
     /// Returns whether the `StockPiece` is equivalent to this `Bin`.
     fn matches_stock_piece(&self, stock_piece: &StockPiece) -> bool;
-}
-
-/// Strategy for choosing WHICH existing bin a cut piece is assigned to during
-/// greedy construction (V60-lite). `FirstFit` keeps the original behaviour;
-/// `BestFit` prefers the fullest bin to pack tighter and open fewer sheets.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BinAssignment {
-    FirstFit,
-    BestFit,
 }
 
 struct OptimizerUnit<'a, B>
@@ -647,33 +637,6 @@ where
         R: Rng + ?Sized,
         B: Clone,
     {
-        // Default (GA path): first-fit bin assignment, unchanged behaviour.
-        Self::with_heuristic_assignment(
-            possible_stock_pieces,
-            cut_pieces,
-            blade_width,
-            heuristic,
-            BinAssignment::FirstFit,
-            rng,
-        )
-    }
-
-    /// Builds a unit by greedily assigning each cut piece to a bin using the
-    /// given placement `heuristic` and the given bin-`assignment` strategy
-    /// (which sheet a piece goes to). Used by the construction heuristic to
-    /// generate both First-Fit and Best-Fit candidates (V60-lite).
-    fn with_heuristic_assignment<R>(
-        possible_stock_pieces: &'a [StockPiece],
-        cut_pieces: &[&CutPieceWithId],
-        blade_width: usize,
-        heuristic: &B::Heuristic,
-        assignment: BinAssignment,
-        rng: &mut R,
-    ) -> Result<OptimizerUnit<'a, B>>
-    where
-        R: Rng + ?Sized,
-        B: Clone,
-    {
         let mut unit = OptimizerUnit {
             bins: Vec::new(),
             possible_stock_pieces,
@@ -683,11 +646,7 @@ where
         };
 
         for cut_piece in cut_pieces {
-            let placed = match assignment {
-                BinAssignment::FirstFit => unit.first_fit_with_heuristic(cut_piece, heuristic, rng),
-                BinAssignment::BestFit => unit.best_fit_with_heuristic(cut_piece, heuristic, rng),
-            };
-            if !placed {
+            if !unit.first_fit_with_heuristic(cut_piece, heuristic, rng) {
                 unit.unused_cut_pieces.insert((*cut_piece).clone());
             }
         }
@@ -700,6 +659,7 @@ where
         mut cut_pieces: Vec<&CutPieceWithId>,
         blade_width: usize,
         random_seed: u64,
+        stop: Option<&AtomicBool>,
     ) -> Result<Vec<OptimizerUnit<'a, B>>>
     where
         B: Clone,
@@ -736,6 +696,7 @@ where
 
         cut_pieces.sort_by_key(|p| cmp::Reverse((p.width, p.length)));
         for heuristic in &possible_heuristics {
+            check_running(stop)?;
             units.push(OptimizerUnit::with_heuristic(
                 possible_stock_pieces,
                 &cut_pieces,
@@ -747,6 +708,7 @@ where
 
         if cut_pieces.len() > 2 {
             for heuristic in &possible_heuristics {
+                check_running(stop)?;
                 cut_pieces.shuffle(&mut rng);
                 units.push(OptimizerUnit::with_heuristic(
                     possible_stock_pieces,
@@ -758,6 +720,7 @@ where
             }
 
             for _ in 0..num_units - units.len() {
+                check_running(stop)?;
                 cut_pieces.shuffle(&mut rng);
                 units.push(OptimizerUnit::with_random_heuristics(
                     possible_stock_pieces,
@@ -801,40 +764,78 @@ where
         self.add_to_new_bin(cut_piece, rng)
     }
 
-    /// Best-Fit bin assignment (V60-lite). Instead of dropping a piece into the
-    /// first bin that accepts it, trial-insert it into every existing bin (on a
-    /// clone) and commit to the bin whose resulting fitness is highest — i.e. the
-    /// sheet where the piece packs tightest. This consolidates pieces into
-    /// well-filled sheets and can open fewer sheets than first-fit; it never
-    /// opens more, so pick_best_candidate makes it zero-regression. Falls back to
-    /// a new bin only when no existing bin accepts the piece.
-    fn best_fit_with_heuristic<R>(
+    /// Insert in the tightest existing bin, breaking ties in bin order.
+    /// If both policies still share a prefix and first-fit chooses a
+    /// different bin, retain first-fit here and return the best-fit branch.
+    /// Choosing between existing bins does not consume any random numbers.
+    fn place_best_fit<R: Rng + ?Sized>(
         &mut self,
         cut_piece: &CutPieceWithId,
         heuristic: &B::Heuristic,
         rng: &mut R,
-    ) -> bool
+        keep_first_fit: bool,
+    ) -> (bool, Option<Self>)
     where
-        R: Rng + ?Sized,
         B: Clone,
     {
-        let mut best: Option<(usize, f64)> = None;
-        for (i, bin) in self.bins.iter().enumerate() {
-            let mut trial = bin.clone();
-            if trial.insert_cut_piece_with_heuristic(cut_piece, heuristic) {
-                let f = trial.fitness();
-                if best.is_none_or(|(_, bf)| f > bf) {
-                    best = Some((i, f));
+        if self.bins.len() <= 1 {
+            return (
+                self.first_fit_with_heuristic(cut_piece, heuristic, rng),
+                None,
+            );
+        }
+        let mut eligible = self
+            .bins
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.can_fit(cut_piece));
+        let Some((i, first)) = eligible.next() else {
+            return (self.add_to_new_bin(cut_piece, rng), None);
+        };
+        let Some(second) = eligible.next() else {
+            return (
+                self.bins[i].insert_cut_piece_with_heuristic(cut_piece, heuristic),
+                None,
+            );
+        };
+
+        // can_fit tests exactly the same two legal orientations as insert.
+        let mut first_fit = first.clone();
+        if !first_fit.insert_cut_piece_with_heuristic(cut_piece, heuristic) {
+            // Defensive fallback for a future bin type whose fit check
+            // only supplies a necessary, but not sufficient, condition.
+            return (
+                self.first_fit_with_heuristic(cut_piece, heuristic, rng),
+                None,
+            );
+        }
+        let mut score = first_fit.fitness();
+        let mut better = None;
+        for (j, bin) in std::iter::once(second).chain(eligible) {
+            if !bin.can_improve_fitness(cut_piece, score) {
+                continue;
+            }
+            let mut candidate = bin.clone();
+            if candidate.insert_cut_piece_with_heuristic(cut_piece, heuristic) {
+                let value = candidate.fitness();
+                if value > score {
+                    score = value;
+                    better = Some((j, candidate));
                 }
             }
         }
-
-        if let Some((i, _)) = best {
-            // Re-run the (deterministic) insert on the chosen real bin.
-            return self.bins[i].insert_cut_piece_with_heuristic(cut_piece, heuristic);
+        if let Some((j, best_fit)) = better {
+            if keep_first_fit {
+                let mut other = self.clone();
+                other.bins[j] = best_fit;
+                self.bins[i] = first_fit;
+                return (true, Some(other));
+            }
+            self.bins[j] = best_fit;
+        } else {
+            self.bins[i] = first_fit;
         }
-
-        self.add_to_new_bin(cut_piece, rng)
+        (true, None)
     }
 
     fn add_to_new_bin<R>(&mut self, cut_piece: &CutPieceWithId, rng: &mut R) -> bool
@@ -1030,9 +1031,18 @@ where
 /// Error while optimizing.
 #[derive(Debug)]
 pub enum Error {
+    /// This attempt was cancelled by its caller. No partial population is usable.
+    Cancelled,
     /// There was no stock piece that could contain this demand piece.
     NoFitForCutPiece(CutPiece),
 }
+fn check_running(stop: Option<&AtomicBool>) -> Result<()> {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
 fn no_fit_for_cut_piece_error(cut_piece: &CutPieceWithId) -> Error {
     Error::NoFitForCutPiece(CutPiece {
         quantity: 1,
@@ -1048,6 +1058,7 @@ type Result<T> = std::result::Result<T, Error>;
 /// A valid solution to an optimization.
 #[cfg_attr(feature = "serialize", derive(Deserialize, Serialize))]
 #[cfg_attr(feature = "serialize", serde(rename_all = "camelCase"))]
+#[derive(Clone)]
 pub struct Solution {
     /// Fitness score for this solution.
     /// Ranges between 0.0 and 1.0 inclusive, with 1.0 being a perfect solution with no waste.
@@ -1086,6 +1097,119 @@ pub struct SolutionSet {
     pub solutions: Vec<Solution>,
 }
 
+/// Cache key for a deterministic first-fit/best-fit window on one
+/// stock size. Changing the seed only changes the first cut on each
+/// fresh sheet. Every subsequent placement uses an explicit heuristic.
+pub struct WindowOpenings {
+    guillotine: bool,
+    can_rotate: bool,
+    // At most six split rules times two orientation preferences.
+    first: Vec<[u8; 12]>,
+    later: [u8; 12],
+}
+
+impl WindowOpenings {
+    /// Build once for the possible window parts. Mixed stock requests
+    /// retain the raw opening decisions, since dimensions can differ.
+    pub fn new(stocks: &[StockPiece], cuts: &[CutPiece], guillotine: bool) -> Self {
+        let mut profile = Self {
+            guillotine,
+            can_rotate: cuts.iter().any(|c| c.can_rotate),
+            first: Vec::new(),
+            later: std::array::from_fn(|i| i as u8),
+        };
+        let [stock] = stocks else { return profile };
+        let free = Rect {
+            x: 0,
+            y: 0,
+            width: stock.width,
+            length: stock.length,
+        };
+        let outcomes = |cut: &CutPiece| {
+            let part = CutPieceWithId {
+                id: 0,
+                external_id: None,
+                width: cut.width,
+                length: cut.length,
+                can_rotate: cut.can_rotate,
+                pattern_direction: cut.pattern_direction,
+            };
+            let mut keys = [0; 12];
+            for prefer in [false, true] {
+                let turned = match free.fit_cut_piece(stock.pattern_direction, &part, prefer) {
+                    Fit::Upright | Fit::UprightExact => false,
+                    Fit::Rotated | Fit::RotatedExact => true,
+                    Fit::None => return None,
+                };
+                let (w, h) = if turned {
+                    (cut.length, cut.width)
+                } else {
+                    (cut.width, cut.length)
+                };
+                let placed = Rect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    length: h,
+                };
+                for &split in &guillotine::SplitHeuristic::ALL {
+                    let horizontal = guillotine && split.horizontal(&free, &placed);
+                    keys[2 * split as usize + usize::from(prefer)] =
+                        2 * u8::from(horizontal) + u8::from(turned);
+                }
+            }
+            Some(keys)
+        };
+        let Some(first) = cuts.iter().map(outcomes).collect::<Option<Vec<_>>>() else {
+            return profile;
+        };
+        // The largest part is known on sheet one. Further sheets may
+        // open with any part, so a pair of heuristics is equivalent
+        // only if all of these parts yield identical first cuts.
+        for i in 1..12 {
+            if let Some(j) = (0..i).find(|&j| first.iter().all(|v| v[i] == v[j])) {
+                profile.later[i] = j as u8;
+            }
+        }
+        profile.first = first;
+        profile
+    }
+
+    /// The caller supplies the first part after stable descending-area
+    /// sorting. Use a separate key per ordered window and reset after any
+    /// change to its contents. Windows larger than eight bypass the cache.
+    pub fn key(&self, seed: u64, sheets: usize, first: usize) -> Option<[u8; 8]> {
+        let mut keys = [0; 8];
+        let slots = keys.get_mut(..sheets)?;
+        if !self.guillotine && !self.can_rotate {
+            return Some(keys);
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        for (i, key) in slots.iter_mut().enumerate() {
+            // Mirror add_to_new_bin. Its filtered iterator has length one.
+            let _ = std::iter::once(()).filter(|_| true).choose(&mut rng);
+            let (split, rotate) = if self.guillotine {
+                let (_, split, rotate): <GuillotineBin as Bin>::Heuristic = rng.gen();
+                (split as usize, rotate)
+            } else {
+                let (_, rotate): <MaxRectsBin as Bin>::Heuristic = rng.gen();
+                (0, rotate)
+            };
+            let index = 2 * split
+                + usize::from(
+                    self.can_rotate && rotate == guillotine::RotateCutPieceHeuristic::PreferRotated,
+                );
+            let choices = if i == 0 && !self.first.is_empty() {
+                self.first.get(first)?
+            } else {
+                &self.later
+            };
+            *key = choices[index];
+        }
+        Some(keys)
+    }
+}
+
 /// Optimizer for optimizing rectangular cut pieces from rectangular
 /// stock pieces.
 pub struct Optimizer {
@@ -1097,6 +1221,7 @@ pub struct Optimizer {
     ga_epochs: u32,
     ga_breed_factor: f64,
     ga_survival_factor: f64,
+    ga_stop: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Optimizer {
@@ -1110,6 +1235,7 @@ impl Default for Optimizer {
             ga_epochs: 100,
             ga_breed_factor: 0.5,
             ga_survival_factor: 0.6,
+            ga_stop: None,
         }
     }
 }
@@ -1218,6 +1344,13 @@ impl Optimizer {
         self
     }
 
+    /// Use a fresh, one-way stop flag for this GA attempt. The caller
+    /// may set it to true to cancel between individual layouts.
+    pub fn set_ga_cancellation(&mut self, stop: Arc<AtomicBool>) -> &mut Self {
+        self.ga_stop = Some(stop);
+        self
+    }
+
     /// Set number of epochs for the genetic search.
     pub fn set_ga_epochs(&mut self, epochs: u32) -> &mut Self {
         self.ga_epochs = epochs.max(1);
@@ -1286,94 +1419,234 @@ impl Optimizer {
         self.optimize_top_k::<MaxRectsBin, F>(top_k, progress_callback)
     }
 
-    /// Build a First-Fit-Decreasing heuristic solution for guillotine
-    /// mode (no GA evolution).  Sorts cut pieces by area (largest first)
-    /// and places each in the first available free rectangle using the
-    /// first available heuristic.  Returns a Vec<Solution> with the
-    /// resulting layout (or empty if pieces don't fit).
+    /// First-fit and best-fit constructions, with disjoint waste rectangles.
     pub fn build_guillotine_heuristic(&self) -> Vec<Solution> {
-        // H2/V56: evaluate EVERY heuristic variant (not just the first) and
-        // return one Solution per variant. The service-level pick_best_candidate
-        // then selects the best construction, which raises the heuristic floor
-        // that large timed-out jobs fall back to (see V55/H1).
-        // Sort cut pieces by area, largest first.
-        let mut cuts: Vec<&CutPieceWithId> = self.cut_pieces.iter().collect();
-        cuts.sort_by_key(|c| {
-            std::cmp::Reverse((c.width as u64).saturating_mul(c.length as u64))
-        });
-        let mut solutions = Vec::new();
-        // V60-lite: evaluate every placement heuristic under BOTH bin-assignment
-        // strategies (first-fit and best-fit-decreasing). pick_best_candidate
-        // then picks the construction with the fewest sheets — best-fit can open
-        // fewer bins, never more, so this is zero-regression by construction.
-        for assignment in [BinAssignment::FirstFit, BinAssignment::BestFit] {
-        for heuristic in &GuillotineBin::possible_heuristics() {
-            let mut rng = rand::rngs::StdRng::seed_from_u64(self.random_seed);
-            // V7 fix: with_heuristic_assignment already places every cut piece,
-            // so we must NOT iterate cuts a second time (that would duplicate
-            // placements, N -> N*2).
-            let Ok(mut unit) = OptimizerUnit::<GuillotineBin>::with_heuristic_assignment(
-                &self.stock_pieces,
-                &cuts,
-                self.cut_width,
-                heuristic,
-                assignment,
-                &mut rng,
-            ) else {
-                continue;
-            };
-            if unit.bins.is_empty() {
-                continue;
-            }
-            let mut result_sheets: Vec<ResultStockPiece> =
-                unit.bins.drain(..).map(Into::into).collect();
-            result_sheets.sort_by_key(|p| std::cmp::Reverse((p.width, p.length)));
-            let fitness = unit.fitness();
-            let price = result_sheets.iter().map(|s| s.price).sum();
-            solutions.push(Solution::from_components(fitness, result_sheets, price));
-        }
-        }
-        solutions
+        self.construct::<GuillotineBin>(false)
     }
 
-    /// Build a First-Fit-Decreasing heuristic solution for nested mode
-    /// (no GA evolution).  Same shape as `build_guillotine_heuristic`
-    /// but uses `MaxRectsBin` heuristics.
+    /// MaxRects constructions, including disjoint waste rectangles.
     pub fn build_nested_heuristic(&self) -> Vec<Solution> {
-        // H2/V56: evaluate EVERY MaxRects heuristic variant, one Solution each.
-        let mut cuts: Vec<&CutPieceWithId> = self.cut_pieces.iter().collect();
-        cuts.sort_by_key(|c| {
-            std::cmp::Reverse((c.width as u64).saturating_mul(c.length as u64))
-        });
-        let mut solutions = Vec::new();
-        // V60-lite: both first-fit and best-fit-decreasing bin assignment.
-        for assignment in [BinAssignment::FirstFit, BinAssignment::BestFit] {
-        for heuristic in &MaxRectsBin::possible_heuristics() {
-            let mut rng = rand::rngs::StdRng::seed_from_u64(self.random_seed);
-            // V7 fix: with_heuristic_assignment already places every cut piece;
-            // no 2nd pass.
-            let Ok(mut unit) = OptimizerUnit::<MaxRectsBin>::with_heuristic_assignment(
-                &self.stock_pieces,
-                &cuts,
-                self.cut_width,
-                heuristic,
-                assignment,
-                &mut rng,
-            ) else {
-                continue;
-            };
+        self.construct::<MaxRectsBin>(false)
+    }
+
+    /// Guillotine constructions for placement-only scoring. Skips identical
+    /// one-bin best fits and leaves waste_pieces empty.
+    pub fn build_guillotine_placements(&self) -> Vec<Solution> {
+        self.construct::<GuillotineBin>(true)
+    }
+
+    /// MaxRects constructions for placement-only scoring. Skips identical
+    /// one-bin best fits and leaves waste_pieces empty.
+    pub fn build_nested_placements(&self) -> Vec<Solution> {
+        self.construct::<MaxRectsBin>(true)
+    }
+
+    /// Return the first minimum-sheet complete construction in a
+    /// single-stock window. The supplied bound must never exceed the
+    /// minimum. A bound of zero disables the early success exit.
+    pub fn build_window_placement(&self, guillotine: bool, lower_bound: usize) -> Option<Solution> {
+        if guillotine {
+            self.window_fit::<GuillotineBin>(lower_bound)
+        } else {
+            self.window_fit::<MaxRectsBin>(lower_bound)
+        }
+    }
+
+    fn construction_rules<B: Bin>(
+        &self,
+        placements_only: bool,
+    ) -> (Vec<&CutPieceWithId>, Vec<B::Heuristic>) {
+        let mut cuts: Vec<_> = self.cut_pieces.iter().collect();
+        cuts.sort_by_key(|c| std::cmp::Reverse((c.width as u64).saturating_mul(c.length as u64)));
+        let mut heuristics = B::possible_heuristics();
+        if placements_only && cuts.iter().all(|c| !c.can_rotate) {
+            heuristics.retain(|h| !B::prefers_rotation(h));
+        }
+        (cuts, heuristics)
+    }
+
+    fn empty_unit<B: Bin>(&self) -> OptimizerUnit<'_, B> {
+        OptimizerUnit {
+            bins: Vec::new(),
+            possible_stock_pieces: &self.stock_pieces,
+            available_stock_pieces: self.stock_pieces.clone(),
+            unused_cut_pieces: Default::default(),
+            blade_width: self.cut_width,
+        }
+    }
+
+    fn encode_construction<B>(mut unit: OptimizerUnit<B>, placements_only: bool) -> Solution
+    where
+        B: Bin + Clone + Send + Into<ResultStockPiece>,
+    {
+        let mut stocks: Vec<ResultStockPiece> = unit
+            .bins
+            .drain(..)
+            .map(|b| {
+                if placements_only {
+                    b.placements()
+                } else {
+                    b.into()
+                }
+            })
+            .collect();
+        stocks.sort_by_key(|p| std::cmp::Reverse((p.width, p.length)));
+        let price = stocks.iter().map(|s| s.price).sum();
+        // Preserve legacy heuristic fitness after drain, zero for a
+        // complete construction and negative with unused pieces.
+        Solution::from_components(unit.fitness(), stocks, price)
+    }
+
+    fn window_fit<B>(&self, lower_bound: usize) -> Option<Solution>
+    where
+        B: Bin + Clone + Send + Into<ResultStockPiece>,
+    {
+        // All complete constructions have equal heuristic fitness.
+        // On ties all first-fit rules precede all best-fit rules.
+        // Once a prefix has opened as many sheets as the winner, no
+        // placement of its suffix can win. Skip failures immediately.
+        let (cuts, heuristics) = self.construction_rules::<B>(true);
+        let mut winner = None;
+        let mut limit = usize::MAX;
+        let mut unit = self.empty_unit::<B>();
+        let initial_rng = rand::rngs::StdRng::seed_from_u64(self.random_seed);
+        for first in [true, false] {
+            'trial: for heuristic in &heuristics {
+                unit.bins.clear();
+                unit.available_stock_pieces.clone_from(&self.stock_pieces);
+                let mut rng = initial_rng.clone();
+                for (i, &piece) in cuts.iter().enumerate() {
+                    if i % 64 == 0 && check_running(self.ga_stop.as_deref()).is_err() {
+                        return None;
+                    }
+                    let success = if first {
+                        unit.first_fit_with_heuristic(piece, heuristic, &mut rng)
+                    } else {
+                        unit.place_best_fit(piece, heuristic, &mut rng, false).0
+                    };
+                    if !success || unit.bins.len() >= limit {
+                        continue 'trial;
+                    }
+                }
+                if unit.bins.is_empty() {
+                    continue;
+                }
+                limit = unit.bins.len();
+                if limit <= lower_bound {
+                    return Some(Self::encode_construction(unit, true));
+                }
+                winner = Some(std::mem::take(&mut unit.bins));
+            }
+        }
+        unit.bins = winner?;
+        Some(Self::encode_construction(unit, true))
+    }
+
+    fn construct<B>(&self, placements_only: bool) -> Vec<Solution>
+    where
+        B: Bin + Clone + Send + Into<ResultStockPiece>,
+    {
+        let (cuts, heuristics) = self.construction_rules::<B>(placements_only);
+        let mut solutions: Vec<Solution> = Vec::with_capacity(2 * heuristics.len());
+        let mut best_fit = Vec::new();
+        let encode = |unit| Self::encode_construction(unit, placements_only);
+        let single = placements_only && self.stock_pieces.len() == 1;
+        let record = |known: &mut Vec<Solution>, unit: OptimizerUnit<B>| {
+            // With a single stock type, the dimensions, pattern and price
+            // are fixed and sorting the bins cannot change their order.
+            // Compare placements before allocating output vectors. Use
+            // the public fields, as UsedCutPiece equality only compares IDs.
+            if single {
+                let score = if unit.unused_cut_pieces.is_empty() {
+                    0.0
+                } else {
+                    -1.0
+                };
+                if known.iter().any(|old| {
+                    old.fitness == score
+                        && old.stock_pieces.len() == unit.bins.len()
+                        && unit.bins.iter().zip(&old.stock_pieces).all(|(bin, stock)| {
+                            bin.cut_pieces().len() == stock.cut_pieces.len()
+                                && bin
+                                    .cut_pieces()
+                                    .zip(&stock.cut_pieces)
+                                    .all(|(a, b)| ResultCutPiece::from(a) == *b)
+                        })
+                }) {
+                    return;
+                }
+            }
+            known.push(Self::encode_construction(unit, placements_only));
+        };
+        // Every trial used to restart the same stream. Copy its
+        // initial state to expand the seed just once.
+        let initial_rng = rand::rngs::StdRng::seed_from_u64(self.random_seed);
+        for heuristic in &heuristics {
+            if check_running(self.ga_stop.as_deref()).is_err() {
+                return Vec::new();
+            }
+            let mut rng = initial_rng.clone();
+            let mut unit = self.empty_unit::<B>();
+            let mut alternative: Option<(OptimizerUnit<B>, rand::rngs::StdRng)> = None;
+            for (i, &piece) in cuts.iter().enumerate() {
+                if i % 64 == 63 && check_running(self.ga_stop.as_deref()).is_err() {
+                    return Vec::new();
+                }
+                let placed = if let Some((other, random)) = &mut alternative {
+                    if !other.place_best_fit(piece, heuristic, random, false).0 {
+                        other.unused_cut_pieces.insert(piece.clone());
+                    }
+                    unit.first_fit_with_heuristic(piece, heuristic, &mut rng)
+                } else {
+                    let (placed, fork) = unit.place_best_fit(piece, heuristic, &mut rng, true);
+                    alternative = fork.map(|other| (other, rng.clone()));
+                    placed
+                };
+                if !placed {
+                    unit.unused_cut_pieces.insert(piece.clone());
+                }
+            }
             if unit.bins.is_empty() {
                 continue;
             }
-            let mut result_sheets: Vec<ResultStockPiece> =
-                unit.bins.drain(..).map(Into::into).collect();
-            result_sheets.sort_by_key(|p| std::cmp::Reverse((p.width, p.length)));
-            let fitness = unit.fitness();
-            let price = result_sheets.iter().map(|s| s.price).sum();
-            solutions.push(Solution::from_components(fitness, result_sheets, price));
+            if let Some((alt, _)) = alternative {
+                record(&mut best_fit, alt);
+            } else if !placements_only {
+                best_fit.push(encode(unit.clone()));
+            }
+            record(&mut solutions, unit);
         }
+        // Keep first-fit and best-fit order. The two sets may still
+        // contain a common placement, so merge them before final comparison.
+        if single && best_fit.is_empty() {
+            return solutions;
         }
-        solutions
+        solutions.extend(best_fit);
+        if !placements_only {
+            return solutions;
+        }
+        let mut unique: Vec<Solution> = Vec::with_capacity(solutions.len());
+        for candidate in solutions {
+            if unique.iter().any(|old| {
+                old.fitness == candidate.fitness
+                    && old.stock_pieces.len() == candidate.stock_pieces.len()
+                    && old
+                        .stock_pieces
+                        .iter()
+                        .zip(&candidate.stock_pieces)
+                        .all(|(a, b)| {
+                            a.width == b.width
+                                && a.length == b.length
+                                && a.price == b.price
+                                && a.pattern_direction == b.pattern_direction
+                                && a.cut_pieces == b.cut_pieces
+                        })
+            }) {
+                continue;
+            }
+            unique.push(candidate);
+        }
+        unique
     }
 
     fn optimize<B, F>(&self, progress_callback: F) -> Result<Solution>
@@ -1398,6 +1671,7 @@ impl Optimizer {
         F: Fn(f64),
     {
         let top_k = top_k.max(1);
+        check_running(self.ga_stop.as_deref())?;
         // If there are no cut pieces, there's nothing to optimize.
         if self.cut_pieces.is_empty() {
             return Ok(SolutionSet {
@@ -1415,7 +1689,10 @@ impl Optimizer {
             .map(|sp| (sp.width, sp.length))
             .collect();
 
-        let num_runs = size_set.len() + if self.allow_mixed_stock_sizes { 1 } else { 0 };
+        // With a single size the all-stock and per-size inputs, their
+        // order and seed are identical. Run the population only once.
+        let repeat = self.allow_mixed_stock_sizes && size_set.len() == 1;
+        let num_runs = size_set.len() + usize::from(self.allow_mixed_stock_sizes && !repeat);
         let callback = |progress| {
             progress_callback(progress / num_runs as f64);
         };
@@ -1424,7 +1701,7 @@ impl Optimizer {
         if self.allow_mixed_stock_sizes {
             // Optimize with all stock sizes
             if let Ok(mut candidates) =
-                self.optimize_with_stock_pieces_top_k::<B, _>(&self.stock_pieces.clone(), top_k, &callback)
+                self.optimize_with_stock_pieces_top_k::<B, _>(&self.stock_pieces, top_k, &callback)
             {
                 all_candidates.append(&mut candidates);
             }
@@ -1433,6 +1710,12 @@ impl Optimizer {
         // Optimize each stock size separately and see if any have better result than
         // when optimizing with all stock sizes.
         for (i, (width, length)) in size_set.iter().enumerate() {
+            check_running(self.ga_stop.as_deref())?;
+            if repeat {
+                // Preserve both copies, including ties at the top-k cutoff.
+                all_candidates.extend_from_within(..);
+                break;
+            }
             let stock_pieces: Vec<StockPiece> = self
                 .stock_pieces
                 .iter()
@@ -1450,6 +1733,7 @@ impl Optimizer {
             }
         }
 
+        check_running(self.ga_stop.as_deref())?;
         if all_candidates.is_empty() {
             return Err(no_fit_for_cut_piece_error(&self.cut_pieces[0]));
         }
@@ -1500,16 +1784,26 @@ impl Optimizer {
             cut_pieces,
             self.cut_width,
             self.random_seed,
+            self.ga_stop.as_deref(),
         )?;
 
         let population_size = units.len();
-        let mut result_units = Population::new(units)
+        let mut population = Population::new(units);
+        population
             .set_size(population_size)
             .set_rand_seed(self.random_seed)
             .set_breed_factor(self.ga_breed_factor)
-            .set_survival_factor(self.ga_survival_factor)
-            .epochs(self.ga_epochs, progress_callback)
-            .finish();
+            .set_survival_factor(self.ga_survival_factor);
+        if let Some(flag) = &self.ga_stop {
+            population
+                .epochs_until(self.ga_epochs, progress_callback, &|| {
+                    flag.load(Ordering::Relaxed)
+                })
+                .ok_or(Error::Cancelled)?;
+        } else {
+            population.epochs(self.ga_epochs, progress_callback);
+        }
+        let mut result_units = population.finish();
 
         if result_units.is_empty() {
             return Err(no_fit_for_cut_piece_error(&self.cut_pieces[0]));
@@ -1523,6 +1817,7 @@ impl Optimizer {
 
         let mut solutions: Vec<Solution> = Vec::with_capacity(top_k);
         for mut unit in result_units.drain(..) {
+            check_running(self.ga_stop.as_deref())?;
             if !unit.unused_cut_pieces.is_empty() {
                 break;
             }

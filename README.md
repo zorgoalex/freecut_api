@@ -33,9 +33,10 @@ The goal is to make practical cutting optimization accessible to small workshops
   consuming table/film length
 - Rotation constraints and pattern direction flags
 - Multi-start optimization with deterministic seeds
-- Two solver engines: GA (`engine: "ga"`, default) and instant multi-variant FFD
-  construction (`engine: "heuristic"`, ~25-40x faster on large jobs) with
-  `cut_quality` post-process tiers (sheet consolidation + anytime LNS)
+- Genetic and heuristic engines with bounded placement refinement
+- Multi-sheet consolidation, dense repeated patterns and large neighborhood search
+- [Layout selection](docs/API_SPEC.md#final-layout-selection) with cut-tree,
+  instance and offcut checks
 - Visual-remnant connectivity telemetry (`summary.remnant`) for offcut reusability
 - **Multi-sheet support** with automatic sheet allocation
 - **Partial placement** with unplaced items tracking
@@ -79,6 +80,19 @@ docker run --rm -p 8088:8088 freecut-mvp
 - Cutting optimization research log:
   [`RU`](docs/research/cutting-optimization-research-log.ru.md) /
   [`EN`](docs/research/cutting-optimization-research-log.en.md)
+
+### Engine version
+
+`GET /version` and `GET /openapi.json` report the version embedded in the
+running binary. In `0.2.0+20261228.1`, `0.2.0` identifies the engine release
+and `20261228.1` identifies the source build (UTC date and daily sequence).
+Version 0.2.0 includes the updated nested, guillotine and vacuum-table searches.
+Several older builds reported only `0.1.0`.
+
+For each release, update the package version in `Cargo.toml`, the matching
+entry in `Cargo.lock`, the OpenAPI snapshot and the example in
+`docs/API_SPEC.md`. Assign a new build identifier when releasing another build
+of the same engine version. Verify the full version on the running service.
 
 ## Main Endpoints
 - `POST /v1/optimize` - standard optimizer (with optional portfolio mode).
@@ -147,13 +161,16 @@ Example file: `examples/optimize_request.json`
   - `layout_mode`: Layout mode: `"guillotine"` (default, guillotine-only cuts), `"nested"`, or `"vacuum_table"`. Optional in the request.
   - `vacuum`: Optional settings used only with `layout_mode: "vacuum_table"`.
     - `direction`: `"optimal"` (default), `"width"`, or `"height"`. The service clusters parts toward the left/top edge while keeping the effective kerf gap.
-  - `engine`: Optional solver engine: `"ga"` (default) or `"heuristic"` — instant
-    FFD construction without GA (same floor quality as a timed-out GA, ~25-40x
-    faster on large jobs).
-  - `cut_quality`: Optional post-process tier for `engine: "heuristic"`:
-    `"fast"` (floor only), `"balanced"` (sheet consolidation), `"max"`
-    (consolidation + anytime LNS). Ignored for `engine: "ga"`. Explicit
-    `consolidate`/`lns` objects override the tier (see `docs/API_SPEC.md`).
+    - `algorithm` selects `"standard"` or `"min_film"` for roll film.
+    - With a fixed direction and unchanged inventory and load count,
+      `standard` keeps each row together. It may change the order within
+      and between rows to enlarge a usable corner offcut.
+  - `engine` selects `"ga"` (default) or `"heuristic"`. Both can refine
+    the selected layout. For mixed stock dimensions, this pass works
+    separately on each stock ID.
+  - `cut_quality` controls heuristic effort. Use `"fast"` for previews,
+    `"balanced"` for consolidation, or `"max"` for deeper search with LNS.
+    See [selection criteria and limits](docs/API_SPEC.md#final-layout-selection).
   - `include_svg`: Optional flag (`true` by default). Set to `false` to skip SVG generation and omit `artifacts.svg` in response.
   - `portfolio`: Optional anytime orchestration settings.
     - `enabled`: Optional (`true` by default when object is present).
